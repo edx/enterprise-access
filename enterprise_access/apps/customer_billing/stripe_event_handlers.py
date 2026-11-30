@@ -14,6 +14,7 @@ from django.conf import settings
 from django.utils import timezone
 from simple_history.utils import bulk_update_with_history
 
+from enterprise_access.apps.api_client.exceptions import RenewalProcessingError
 from enterprise_access.apps.api_client.license_manager_client import LicenseManagerApiClient
 from enterprise_access.apps.customer_billing.constants import (
     SUBSCRIPTION_ITEM_TYPE,
@@ -168,7 +169,7 @@ def persist_stripe_event(event: stripe.Event) -> StripeEventData | None:
             stripe_customer_id=stripe_customer_id,
         ).first()
 
-    record, _ = StripeEventData.objects.get_or_create(
+    record, created = StripeEventData.objects.get_or_create(
         event_id=event.id,
         defaults={
             'event_type': event.type,
@@ -176,6 +177,8 @@ def persist_stripe_event(event: stripe.Event) -> StripeEventData | None:
             'data': event.to_dict(),
         },
     )
+    # Stripe redelivers a failed webhook with the same event id, so only its first delivery creates the record.
+    event._is_first_delivery = created  # pylint: disable=protected-access
     logger.info('Persisted StripeEventData %s', record)
     return record
 
@@ -684,6 +687,29 @@ def _send_payment_receipt(invoice, checkout_intent: CheckoutIntent) -> None:
     )
 
 
+def _send_payment_receipt_once(event: stripe.Event, invoice, checkout_intent: CheckoutIntent) -> None:
+    """
+    Queue the payment receipt on the first delivery of this Stripe event only.
+
+    ``persist_stripe_event()`` marks the delivery that created the event's ``StripeEventData`` record; Stripe's
+    redeliveries of a failed webhook, and replays from the Django admin, find the record and skip the receipt.
+    Trade-off: if queuing fails on the first delivery (a broker error), the webhook fails and the redelivery does
+    not queue it, so that receipt is lost; it's logged at ERROR so it can be resent by hand.
+    """
+    if not getattr(event, '_is_first_delivery', True):
+        logger.info('Stripe event %s was delivered before; not sending its payment receipt again', event.id)
+        return
+    try:
+        _send_payment_receipt(invoice, checkout_intent)
+    except Exception:
+        logger.exception(
+            'Could not queue the payment receipt for Stripe event %s, invoice %s, checkout intent %s; '
+            'redeliveries will not retry it, so resend it by hand',
+            event.id, invoice.id, checkout_intent.uuid,
+        )
+        raise
+
+
 def _send_annual_renewal_emails(invoice, checkout_intent: CheckoutIntent) -> None:
     """Email the admins the payment receipt and the renewal notice for a paid annual renewal invoice."""
     _send_payment_receipt(invoice, checkout_intent)
@@ -894,12 +920,17 @@ def _handle_invoice_paid_status_updated(
             "Processing trial→paid transition for Stripe subscription %s",
             stripe_subscription_id,
         )
-        _process_trial_to_paid_renewal(renewal, stripe_subscription_id, event)
-
-        # After processing, idempotently make sure the paid plan is active.
-        renewal.refresh_from_db()
+        # The invoice is paid, so activate the paid plan before the renewal runs: if License Manager can't
+        # process the renewal, the plan (and the licenses already on it) still works while it's fixed by hand.
         if renewal.renewed_subscription_plan_uuid:
             client.update_subscription_plan(str(renewal.renewed_subscription_plan_uuid), is_active=True)
+        else:
+            logger.error(
+                "SelfServiceSubscriptionRenewal %s record does not have renewed_subscription_plan_uuid",
+                renewal,
+            )
+
+        _process_trial_to_paid_renewal(renewal, stripe_subscription_id, event, checkout_intent)
 
         # Send the trial-end email
         send_trial_end_and_subscription_started_email_task.delay(
@@ -1033,11 +1064,9 @@ class StripeEventHandler:
             if _is_annual_renewal_invoice(invoice, subscription_details):
                 _handle_annual_renewal_invoice_paid(event, checkout_intent, invoice, subscription_details)
                 return
-            # Attempt to send the receipt FIRST before triggering renewal.
-            # Renewal might want to force a retry by raising, risking duplicate receipt emails. We'll
-            # mitigate this by configuring the Braze campaign to avoid sending more than 1 in a 3
-            # day period.
-            _send_payment_receipt(invoice, checkout_intent)
+            # The receipt goes first, so it's sent even when the status update below keeps failing (e.g. a
+            # seat-change invoice has no renewal to process), and once per event, so redeliveries skip it.
+            _send_payment_receipt_once(event, invoice, checkout_intent)
             # only update status for non-trial invoice.paid events
             _handle_invoice_paid_status_updated(event, checkout_intent)
             return
@@ -1433,6 +1462,7 @@ def _process_trial_to_paid_renewal(
     renewal: SelfServiceSubscriptionRenewal,
     stripe_subscription_id: str,
     event: stripe.Event,
+    checkout_intent: CheckoutIntent,
 ):
     """
     Process the trial-to-paid renewal for a subscription.
@@ -1442,11 +1472,16 @@ def _process_trial_to_paid_renewal(
     2. Calls license manager to process the renewal
     3. Marks the renewal as processed
 
+    If License Manager refuses the renewal (``RenewalProcessingError``), redelivering the event can't fix it, so
+    this logs an ``[SSPTrialToPaidRenewal] outcome=halted`` error for its own alert and returns, leaving the
+    renewal unprocessed for a manual fix. Any other error is raised, so Stripe redelivers the event.
+
     Args:
         renewal: The SelfServiceSubscriptionRenewal to process (already looked up
             by stripe_invoice_id in the caller).
         stripe_subscription_id: The Stripe subscription ID
         event: The Stripe event that triggered the renewal
+        checkout_intent: The renewal's CheckoutIntent, for logging
     """
     try:
         # Get the StripeEventData record for this event
@@ -1479,6 +1514,13 @@ def _process_trial_to_paid_renewal(
             f"subscription {stripe_subscription_id}"
         )
 
+    except RenewalProcessingError as exc:
+        logger.error(
+            '[SSPTrialToPaidRenewal] outcome=halted checkout_intent=%s renewal_id=%s '
+            'subscription_plan_renewal_id=%s stripe_event_id=%s stripe_subscription_id=%s error=%r',
+            checkout_intent.uuid, renewal.id, renewal.subscription_plan_renewal_id, event.id,
+            stripe_subscription_id, exc,
+        )
     except Exception as exc:
         logger.exception(
             f"Failed to process trial-to-paid renewal {renewal.id} for "
