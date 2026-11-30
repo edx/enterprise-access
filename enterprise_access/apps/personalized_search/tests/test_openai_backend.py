@@ -155,7 +155,8 @@ class OpenAICallTests(TestCase):
     )
     @ddt.unpack
     def test_sdk_status_errors_are_classified_by_status(self, error_class, status, expected):
-        error = error_class('learner text echoed here', response=mock.Mock(status_code=status, headers={}), body=None)
+        response = mock.Mock(status_code=status, headers={}, request=mock.Mock(headers={}))
+        error = error_class('learner text echoed here', response=response, body=None)
         self.client.chat.completions.create.side_effect = error
         with self.assertRaises(ModelError) as raised:
             self.backend.complete_json(model='gpt-4.1-mini', effort=None, system='S', user='U', max_tokens=10,
