@@ -1772,6 +1772,49 @@ class TestStripeEventHandler(TestCase):
     @mock.patch(
         "enterprise_access.apps.customer_billing.stripe_event_handlers.send_finalized_cancelation_email_task"
     )
+    def test_subscription_deleted_email_uses_only_its_own_subscription_history(
+        self, mock_send_cancelation_email, mock_send_trial_ended_email, _mock_cancel,
+    ):
+        """
+        The ended email is chosen from the deleted subscription's own previous status, not from a newer summary
+        of another subscription on the same checkout intent.
+        """
+        subscription_id = "sub_test_own_history_deleted"
+        self._create_existing_event_data_records(
+            subscription_id, subscription_status=StripeSubscriptionStatus.TRIALING,
+        )
+        _, other_summary = self._create_existing_event_data_records(
+            "sub_test_other_active", subscription_status=StripeSubscriptionStatus.ACTIVE,
+        )
+        other_summary.stripe_event_created_at = timezone.now() - timedelta(minutes=30)
+        other_summary.save()
+
+        self.checkout_intent.enterprise_uuid = uuid.uuid4()
+        self.checkout_intent.save(update_fields=["enterprise_uuid"])
+
+        mock_event = self._create_mock_stripe_event(
+            "customer.subscription.deleted",
+            {
+                "id": subscription_id,
+                "status": "canceled",
+                "metadata": self._create_mock_stripe_subscription(self.checkout_intent),
+            },
+        )
+
+        StripeEventHandler.dispatch(mock_event)
+
+        mock_send_trial_ended_email.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
+        mock_send_cancelation_email.delay.assert_not_called()
+
+    @mock.patch(
+        "enterprise_access.apps.customer_billing.stripe_event_handlers.cancel_all_future_plans"
+    )
+    @mock.patch(
+        "enterprise_access.apps.customer_billing.stripe_event_handlers.send_trial_ended_cancellation_email_task"
+    )
+    @mock.patch(
+        "enterprise_access.apps.customer_billing.stripe_event_handlers.send_finalized_cancelation_email_task"
+    )
     def test_subscription_deleted_no_previous_summary_sends_no_email(
         self, mock_send_cancelation_email, mock_send_trial_ended_email, mock_cancel,
     ):

@@ -293,7 +293,7 @@ def cancel_all_future_plans(checkout_intent, include_processed=True):
 
 def _is_superseded_subscription_event(event: stripe.Event, stripe_subscription_id: str) -> bool:
     """
-    Whether a later created/updated/deleted event for this subscription has already been received.
+    Whether a later updated/deleted event for this subscription has already been received.
 
     Stripe doesn't guarantee delivery order and retries failed deliveries for days, so an older event can be
     handled after a newer one, e.g. a scheduled cancellation after the reinstatement that reversed it. Its
@@ -474,9 +474,11 @@ def _is_annual_renewal_invoice(invoice, subscription_details) -> bool:
 def _subscription_is_canceled(checkout_intent: CheckoutIntent, invoice) -> bool:
     """
     Whether the invoice's subscription has ended. customer.subscription.deleted sets ``is_canceled`` on the
-    renewals, but a late customer.subscription.updated (Stripe doesn't guarantee event order) can set it back.
-    A recorded deletion is terminal, since Stripe never revives a deleted subscription. Filtering on the
-    subscription id lets a new subscription on the same checkout intent still renew.
+    renewals. A late customer.subscription.updated is ignored once the deletion is recorded
+    (``_is_superseded_subscription_event``), but not when both events have the same one-second ``created``, and
+    renewals written before that check can still have been reset. So a recorded deletion is checked too: it's
+    terminal, since Stripe never revives a deleted subscription. Filtering on the subscription id lets a new
+    subscription on the same checkout intent still renew.
     """
     stripe_subscription_id = invoice.parent.subscription_details.subscription
     if checkout_intent.renewals.filter(stripe_subscription_id=stripe_subscription_id, is_canceled=True).exists():
@@ -1427,7 +1429,9 @@ class StripeEventHandler:
         )
         _set_renewal_grace_period(checkout_intent, None, False)
 
-        previous_summary = checkout_intent.previous_summary(event, stripe_object_type='subscription')
+        previous_summary = checkout_intent.previous_summary(
+            event, stripe_object_type='subscription', stripe_subscription_id=subscription['id'],
+        )
         if previous_summary:
             if previous_summary.subscription_status == StripeSubscriptionStatus.ACTIVE:
                 # https://docs.stripe.com/api/subscriptions/object#subscription_object-ended_at
