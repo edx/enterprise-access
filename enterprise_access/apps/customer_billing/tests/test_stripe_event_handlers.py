@@ -2829,6 +2829,59 @@ class TestStripeEventHandler(TestCase):
         mock_send_payment_receipt_email.delay.assert_called_once()
 
     @mock.patch(
+        'enterprise_access.apps.customer_billing.stripe_event_handlers.'
+        'send_trial_end_and_subscription_started_email_task'
+    )
+    @mock.patch('enterprise_access.apps.customer_billing.stripe_event_handlers.send_payment_receipt_email')
+    @mock.patch('enterprise_access.apps.customer_billing.stripe_event_handlers.LicenseManagerApiClient', autospec=True)
+    def test_invoice_paid_trial_to_paid_missing_renewed_plan_uuid(
+        self, mock_lm_client, _mock_send_payment_receipt_email, _mock_send_trial_end_email,
+    ):
+        """
+        When the unprocessed trial-to-paid renewal has no renewed_subscription_plan_uuid, an error is logged and
+        no plan is activated, but the renewal is still processed.
+        """
+        renewal, event = self._first_paid_invoice_event('no_paid_plan')
+        renewal.renewed_subscription_plan_uuid = None
+        renewal.save()
+        lm_client = mock_lm_client.return_value
+        lm_client.process_subscription_plan_renewal.return_value = {'id': 4321}
+
+        with self.assertLogs('enterprise_access.apps.customer_billing.stripe_event_handlers', level='ERROR') as logs:
+            StripeEventHandler.dispatch(event)
+
+        self.assertTrue(
+            any('does not have renewed_subscription_plan_uuid' in line for line in logs.output),
+        )
+        lm_client.update_subscription_plan.assert_not_called()
+        lm_client.process_subscription_plan_renewal.assert_called_once()
+        renewal.refresh_from_db()
+        self.assertIsNotNone(renewal.processed_at)
+
+    @mock.patch('enterprise_access.apps.customer_billing.stripe_event_handlers.send_payment_receipt_email')
+    @mock.patch('enterprise_access.apps.customer_billing.stripe_event_handlers.LicenseManagerApiClient', autospec=True)
+    def test_invoice_paid_receipt_queue_failure_is_logged_and_raised(
+        self, mock_lm_client, mock_send_payment_receipt_email,
+    ):
+        """
+        If queuing the payment receipt fails on the event's first delivery (e.g. a broker error), the failure is
+        logged so the receipt can be resent by hand, and the webhook fails before the renewal is processed.
+        """
+        renewal, event = self._first_paid_invoice_event('receipt_broker_down')
+        mock_send_payment_receipt_email.delay.side_effect = RuntimeError('broker down')
+
+        with self.assertLogs('enterprise_access.apps.customer_billing.stripe_event_handlers', level='ERROR') as logs:
+            with self.assertRaises(RuntimeError):
+                StripeEventHandler.dispatch(event)
+
+        self.assertTrue(
+            any(f'Could not queue the payment receipt for Stripe event {event.id}' in line for line in logs.output),
+        )
+        mock_lm_client.return_value.process_subscription_plan_renewal.assert_not_called()
+        renewal.refresh_from_db()
+        self.assertIsNone(renewal.processed_at)
+
+    @mock.patch(
         "enterprise_access.apps.customer_billing.stripe_event_handlers.LicenseManagerApiClient",
         autospec=True,
     )
