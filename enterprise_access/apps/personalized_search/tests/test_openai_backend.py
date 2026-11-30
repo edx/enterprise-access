@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import ddt
+import httpx2
 import openai
 from django.test import TestCase
 
@@ -155,8 +156,8 @@ class OpenAICallTests(TestCase):
     )
     @ddt.unpack
     def test_sdk_status_errors_are_classified_by_status(self, error_class, status, expected):
-        response = mock.Mock(status_code=status, headers={}, request=mock.Mock(headers={}))
-        error = error_class('learner text echoed here', response=response, body=None)
+        request = httpx2.Request('POST', 'https://api.openai.com/v1/chat/completions')
+        error = error_class('learner text echoed here', response=httpx2.Response(status, request=request), body=None)
         self.client.chat.completions.create.side_effect = error
         with self.assertRaises(ModelError) as raised:
             self.backend.complete_json(model='gpt-4.1-mini', effort=None, system='S', user='U', max_tokens=10,
@@ -168,8 +169,8 @@ class OpenAICallTests(TestCase):
         self.assertNotIn('learner text', str(raised.exception))
 
     @ddt.data(
-        openai.APITimeoutError(request=mock.Mock(headers={})),
-        openai.APIConnectionError(request=mock.Mock(headers={})),
+        openai.APITimeoutError(request=httpx2.Request('POST', 'https://api.openai.com/v1/chat/completions')),
+        openai.APIConnectionError(request=httpx2.Request('POST', 'https://api.openai.com/v1/chat/completions')),
     )
     def test_timeouts_and_connection_errors_stay_retryable(self, error):
         self.client.chat.completions.create.side_effect = error
