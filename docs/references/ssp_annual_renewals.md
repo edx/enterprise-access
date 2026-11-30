@@ -8,8 +8,8 @@ onto next year's License Manager plan. The code is in `customer_billing/stripe_e
 All of this is behind the `enterprise_access.ssp_paid_renewal` WaffleSwitch (`enterprise_access/toggles.py`,
 off by default; `FEATURE_SSP_PAID_RENEWAL` in the tech spec). With it off, a paid renewal invoice only sends the
 payment receipt and the renewal notice and logs an error, `invoice.created` and `invoice.payment_failed` don't
-touch year 1, and `past_due` deactivates every renewal's plan, as before this feature. Turning it off is the
-rollback.
+touch year 1, `past_due` deactivates every renewal's plan, and a renewed term gets the first paid year's
+cancellation, reinstatement and billing error emails, as before this feature. Turning it off is the rollback.
 
 ## When an invoice is an annual renewal
 
@@ -72,11 +72,10 @@ and always null with the switch off). It reads only stored data: no Stripe call 
    from the line quantity. The renewed plan's title is set by `_renewed_plan_title()` (see "Plan titles").
 3. It creates a `SelfServiceSubscriptionRenewal` with `stripe_invoice_id`, then processes the renewal,
    activates year 2 and sets year 1's expiration back to the period start (undoing any grace extension).
-4. Only then does it queue the payment receipt and the renewal notice, and then it marks the record processed.
-   A failed attempt, including a broker error while queuing an email, raises before the processed checkpoint,
-   so Stripe's retry sends the emails. A replay of a processed renewal sends nothing. A retry can repeat an email
-   that was already queued: the receipt if queuing the notice failed, or both if the checkpoint save failed
-   (see architecture pattern #27).
+4. Only then does it queue the renewal receipt (see "Emails in a renewed term"), and then it marks the record
+   processed. A failed attempt, including a broker error while queuing the receipt, raises before the processed
+   checkpoint, so Stripe's retry sends it. A replay of a processed renewal sends nothing. A retry repeats the
+   receipt if it was queued and the checkpoint save then failed (see architecture pattern #27).
 
 If `customer.subscription.deleted` has already canceled the subscription (its renewals are `is_canceled`, or a
 `customer.subscription.deleted` summary exists for its Stripe subscription id, which covers a stale
@@ -95,6 +94,48 @@ Idempotency is keyed on `stripe_invoice_id`. A processed renewal is skipped. An 
 the processing step without creating another License Manager renewal. The resume sends the License Manager
 renewal unchanged, so a renewal that fails on its data (see "Runbook") needs a manual fix before a retry can
 succeed.
+
+## Emails in a renewed term
+
+A paid subscription's trial and first paid year keep the emails they had before this feature. In a renewed term
+(year 2 or later), with the switch on, the same Stripe events send the renewal Braze campaigns instead. Each is
+one campaign shared by Teams and Essentials (`product_type`), configured in edx-internal PR #15172.
+
+`is_renewed_term()` (`customer_billing/utils.py`) decides from the webhook's subscription payload alone, so the
+answer doesn't depend on which earlier events we received: the first paid term starts at `trial_end`
+(`start_date` without a trial), and each renewal starts a later `current_period_start`.
+
+| Stripe event | First paid year, or switch off | Renewed term, switch on |
+| --- | --- | --- |
+| `customer.subscription.updated`, `cancel_at` newly set, `active` | `send_paid_cancellation_email_task` | `send_renewal_cancellation_confirmation_email_task` (`BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID`) |
+| `customer.subscription.updated`, `cancel_at` cleared, `active` | `send_paid_reinstatement_email_task` | `send_renewal_reinstatement_email_task` (`BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID`) |
+| `customer.subscription.updated` -> `past_due` | `send_billing_error_email_task` | `send_renewal_failed_payment_email_task` (`BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID`) |
+| `invoice.paid` (renewal) | payment receipt + renewal notice (switch off only) | `send_renewal_receipt_email_task` (`BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID`), once next year's plan exists |
+
+The trial's emails and the first paid year's receipt and "trial ended, subscription started" email don't change.
+
+- **Cancellation confirmation:** `period_end_date` (Stripe's `cancel_at`, else the period end), `license_count`.
+- **Reinstatement:** `renewal_date`, `new_term_end_date`, `license_count`, `renewal_amount` (Stripe's invoice
+  preview), `price_per_license`, `payment_method`, as the 40-day and 72-hour reminders compute them.
+- **Failed payment:** `renewal_date`, `grace_end_date` (renewal date + `ANNUAL_RENEWAL_GRACE_PERIOD`, the date year 1
+  is kept active to), `new_term_end_date`, `license_count`, `amount_due` and `invoice_url` (the unpaid invoice),
+  `payment_method` (the card Stripe charges). Sent once, on the status change to `past_due`; Stripe's retries during
+  the week don't change the status again. If the failing invoice isn't a `subscription_cycle` invoice (e.g. a
+  mid-term change in a renewed term), there is no grace week, so the task queues the billing error email instead.
+- **Receipt:** `renewal_date` and `new_term_end_date` (the invoice's term line, so a renewal paid late in the grace
+  week keeps the original dates), `payment_date` (the invoice's `paid_at`), `license_count`, `amount_paid`,
+  `price_per_license`, `invoice_number`, `invoice_url`.
+
+All four also send `billing_url` (the admin portal's Billing tab) and the common `product_type`,
+`product_type_display`, `academy_name` and `organization`. The cancellation, reinstatement and failed payment tasks
+read the subscription from Stripe again, uncached, and send nothing if the change no longer holds (reinstated,
+canceled again, or paid). They retry transient Stripe errors.
+
+All four are queued at most once per Stripe event (`_queue_email_once_per_event`): Stripe can deliver an event we
+already handled again, e.g. when our response is lost, and the cancel, reinstate and `past_due` emails are decided
+by comparing with the event before it, which the redelivery repeats. A retry after a failed handler still queues
+the email (architecture pattern #27). The trial's and first paid year's emails don't have this guard, so a
+redelivery repeats them.
 
 ## Audit logs and monitoring
 

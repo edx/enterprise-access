@@ -17,8 +17,14 @@ from enterprise_access.apps.customer_billing.utils import (
     get_campaign_id,
     get_default_ssp_price_lookup_key,
     get_product_type,
+    is_renewed_term,
     get_subscription_period
 )
+
+# A subscription that started on 2025-12-18 with a 14-day trial, so its first paid year started on 2026-01-01.
+SUBSCRIPTION_START = 1766016000
+TRIAL_END = 1767225600
+ONE_YEAR = 365 * 24 * 3600
 
 
 class TestCustomerBillingUtils(TestCase):
@@ -244,6 +250,25 @@ class TestGetCampaignId(TestCase):
         self.assertEqual(essentials_campaign, settings.BRAZE_ENTERPRISE_PROVISION_TRIAL_END_SUBSCRIPTION_ENDED_CAMPAIGN)
         self.assertEqual(teams_campaign, essentials_campaign)
 
+    def test_renewal_term_emails_share_one_campaign_per_email(self):
+        """Each email of a renewed term routes Teams and Essentials to its one shared renewal campaign."""
+        products = [
+            SspProduct(slug='teams-yearly', catalog_query_uuid=uuid4(), academy_uuid=None),
+            SspProduct(slug='ai-academy-yearly', catalog_query_uuid=uuid4(), academy_uuid=uuid4()),
+        ]
+        email_types = [
+            ('renewal_cancellation_confirmation', 'BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID'),
+            ('renewal_failed_payment', 'BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID'),
+            ('renewal_receipt', 'BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID'),
+            ('renewal_reinstatement', 'BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID'),
+        ]
+        for email_type, settings_key in email_types:
+            for product in products:
+                self.assertEqual(
+                    get_campaign_id(email_type, product), getattr(settings, settings_key),
+                    f'Mismatch for email_type={email_type}, product={product.slug}',
+                )
+
     def test_raises_value_error_for_unknown_email_type(self):
         """ValueError should be raised for unrecognised email types."""
         with self.assertRaises(ValueError):
@@ -254,3 +279,49 @@ class TestGetCampaignId(TestCase):
         """ValueError should be raised when the resolved campaign setting is empty."""
         with self.assertRaises(ValueError):
             get_campaign_id('billing_error', None)
+
+
+@ddt.ddt
+class TestIsRenewedTerm(TestCase):
+    """Tests for is_renewed_term."""
+
+    @staticmethod
+    def _subscription(period_start, trial_end=TRIAL_END, **overrides):
+        return {
+            'start_date': SUBSCRIPTION_START,
+            'trial_end': trial_end,
+            'items': {'data': [{'current_period_start': period_start}]},
+            **overrides,
+        }
+
+    @ddt.data(
+        # The trial: its period started with the subscription, before the trial ends.
+        {'period_start': SUBSCRIPTION_START, 'expected': False},
+        # The first paid year starts when the trial ends.
+        {'period_start': TRIAL_END, 'expected': False},
+        # Each renewal starts a later period: year 2, then year 3.
+        {'period_start': TRIAL_END + ONE_YEAR, 'expected': True},
+        {'period_start': TRIAL_END + 2 * ONE_YEAR, 'expected': True},
+    )
+    @ddt.unpack
+    def test_only_a_period_after_the_first_paid_year_is_renewed(self, period_start, expected):
+        """The trial and first paid year are not a renewed term; every later term is."""
+        self.assertEqual(is_renewed_term(self._subscription(period_start)), expected)
+
+    @ddt.data(
+        {'period_start': SUBSCRIPTION_START, 'expected': False},
+        {'period_start': SUBSCRIPTION_START + ONE_YEAR, 'expected': True},
+    )
+    @ddt.unpack
+    def test_without_a_trial_the_first_paid_year_starts_with_the_subscription(self, period_start, expected):
+        """A subscription without a trial is in its first paid year until its first renewal."""
+        self.assertEqual(is_renewed_term(self._subscription(period_start, trial_end=None)), expected)
+
+    @ddt.data(
+        {'items': {'data': []}},
+        {'items': None},
+        {'trial_end': None, 'start_date': None},
+    )
+    def test_missing_period_or_start_is_not_renewed(self, overrides):
+        """Without its period or start, a subscription is not taken to be in a renewed term."""
+        self.assertFalse(is_renewed_term(self._subscription(TRIAL_END + ONE_YEAR, **overrides)))

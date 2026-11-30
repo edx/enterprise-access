@@ -178,6 +178,8 @@ state via ``customer.subscription.updated``. When we observe this state:
     daily ``expire_subscriptions`` job moves enrollments to Audit.
 
 *Braze Emails:* ``BRAZE_BILLING_ERROR_CAMPAIGN`` - Notifies admins of payment failure with link to update payment method.
+In a renewed term (year 2 or later) with ``ssp_paid_renewal`` on, ``BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID``
+is sent instead: the renewal charge failed and the grace week started (see "Emails in a Renewed Term" below).
 
 **Subscription Cancellation (Scheduled)**
 
@@ -194,6 +196,8 @@ On cancellation scheduling:
 
 * **Trial subscriptions:** ``BRAZE_TRIAL_CANCELLATION_CAMPAIGN`` - Confirms scheduled cancellation during trial with end date
 * **Active subscriptions:** ``BRAZE_PAID_CANCELLATION_CAMPAIGN`` - Confirms scheduled cancellation during paid plan with end date
+* **Active subscriptions in a renewed term, with ssp_paid_renewal on:**
+  ``BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID`` instead
 
 **Subscription Reinstatement**
 
@@ -210,6 +214,8 @@ On reinstatement:
 
 * **Trial subscriptions:** ``BRAZE_ENTERPRISE_SSP_TRIAL_SUBSCRIPTION_REINSTATED_CAMPAIGN`` - Confirms trial subscription has been restored.
 * **Active subscriptions:** ``BRAZE_ENTERPRISE_SSP_PAID_SUBSCRIPTION_REINSTATED_CAMPAIGN`` - Confirms paid subscription has been restored.
+* **Active subscriptions in a renewed term, with ssp_paid_renewal on:**
+  ``BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID`` instead
 
 **Subscription Termination (Finalized)**
 
@@ -278,12 +284,12 @@ If they ever differ, access ends on the plan's ``expiration_date``, while the po
 
 **Annual Renewals**
 
-i.e. the second and ensuing paid periods. TBD on the actual flow, here. So far only the notification exists:
+i.e. the second and ensuing paid periods. See ``docs/references/ssp_annual_renewals.md`` for the full flow.
 
 When a paid ``invoice.paid`` (amount > $0) has ``billing_reason == 'subscription_cycle'`` and the same Stripe
-subscription was already paid by an earlier invoice, it is an annual renewal. No ``SelfServiceSubscriptionRenewal``
-exists for it (those only track trial→paid), so the handler does not look one up and no License Manager plan is
-created or activated here. Admins get the payment receipt plus
+subscription was already paid by an earlier invoice, it is an annual renewal. With ``ssp_paid_renewal`` on, the
+handler creates and processes next year's License Manager plan, then admins get
+``BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID``. With it off, nothing is renewed and admins get the payment receipt plus
 ``BRAZE_ENTERPRISE_PROVISION_SUBSCRIPTION_RENEWAL_NOTICE_CAMPAIGN`` (shared by Teams and Essentials via ``product_type``).
 
 *Gotcha:* the first paid invoice at the end of the trial also has ``billing_reason == 'subscription_cycle'``; the
@@ -353,7 +359,19 @@ Key: ``[BEP] = BRAZE_ENTERPRISE_PROVISION``
 +--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
 | Cancelled paid subscription ends     | ``[BEP]_SUBSCRIPTION_ENDED_AND_CANCELLED_CAMPAIGN``             | Paid subscription ended notice                         |
 +--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
-| Annual renewal invoice paid          | ``[BEP]_SUBSCRIPTION_RENEWAL_NOTICE_CAMPAIGN``                  | Paid subscription renewal notice                       |
+| Annual renewal invoice paid          | ``[BEP]_SUBSCRIPTION_RENEWAL_NOTICE_CAMPAIGN``                  | Renewal notice, with ssp_paid_renewal off              |
++--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
+| Renewed term: cancellation scheduled | ``BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID``   | Renewal cancellation confirmation (switch on)          |
++--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
+| Renewed term: cancellation reversed  | ``BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID``               | Renewal reinstatement, next renewal (switch on)        |
++--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
+| Renewed term becomes past_due        | ``BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID``              | Failed renewal payment, grace week (switch on)         |
++--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
+| Annual renewal processed             | ``BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID``                     | Renewal receipt once next year exists (switch on)      |
++--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
+| 40 days before a paid term ends      | ``BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID``             | Paid-to-paid renewal reminder (daily command)          |
++--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
+| 72 hours before a paid term ends     | ``BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID``            | Final paid-to-paid renewal reminder (daily command)    |
 +--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
 | 40 days before a paid term ends      | ``BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID``             | Paid-to-paid renewal reminder (daily command)          |
 +--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+

@@ -326,6 +326,17 @@ before `transaction.atomic()` opens, so the lock is never held across a network 
   `connection.in_atomic_block` from the mocked client to prove the call happened outside the block. Example:
   `customer_billing/top_up_fulfillment.py`, `docs/references/learner_credit_top_ups.md`.
 
+### 33. Waffle switches in tests: clear the request cache before relying on a class-level override
+
+`WaffleSwitch.is_enabled()` caches each switch's value in the `RequestCache`, and nothing clears it between tests.
+`override_waffle_switch` as a **context manager** writes its value into that cache (and leaves it there on exit);
+as a **class decorator** it only sets the switch in the database. So a test class decorated to turn a switch on
+reads a stale "off" if any earlier test read the switch while it was off, and fails only in some run orders.
+A class that relies on the decorator calls `RequestCache.clear_all_namespaces()` at the start of `setUp`, not only
+in a cleanup (see `TestAnnualRenewal`); a test that uses the context manager adds
+`self.addCleanup(RequestCache.clear_all_namespaces)`. In code, check a cheap pure condition before the switch
+(`is_renewed_term(...) and ssp_paid_renewal_enabled()`), so most events never read it.
+
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator
 - Use separate serializers for request/response

@@ -8,6 +8,8 @@ from typing import Union
 from django.apps import apps
 from django.conf import settings
 
+from enterprise_access.apps.customer_billing.constants import SUBSCRIPTION_ITEM_TYPE
+
 
 def datetime_from_timestamp(timestamp: Union[int, float]) -> datetime:
     """
@@ -22,6 +24,46 @@ def datetime_from_timestamp(timestamp: Union[int, float]) -> datetime:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
 
+def get_subscription_item_lines(invoice: dict) -> list[dict]:
+    """
+    Return the invoice lines that bill a subscription item. One-off invoice items (e.g. adjustments) are left out.
+    """
+    lines = (invoice.get('lines') or {}).get('data') or []
+    return [line for line in lines if (line.get('parent') or {}).get('type') == SUBSCRIPTION_ITEM_TYPE]
+
+
+def get_subscription_term_line(invoice: dict) -> dict | None:
+    """
+    Return the invoice line that bills the subscription's term: the first subscription item line that is not a
+    proration. None if there is no such line.
+    """
+    return next((
+        line for line in get_subscription_item_lines(invoice)
+        if not line['parent'].get('subscription_item_details', {}).get('proration')
+    ), None)
+
+
+def get_subscription_first_item(subscription: dict) -> dict | None:
+    """
+    Return the first item of a subscription (a dict, as from ``Subscription.to_dict()``), or None if it has none.
+    """
+    items = (subscription.get('items') or {}).get('data') or []
+    return items[0] if items else None
+
+
+def is_renewed_term(subscription: dict) -> bool:
+    """
+    Whether a Stripe subscription (a dict, as from ``Subscription.to_dict()``) is in a renewed paid term: year 2 or
+    later, rather than its trial or first paid year.
+
+    The first paid term starts when the trial ends (or, without a trial, when the subscription starts), and each
+    renewal starts a later period, so only a renewed term starts after that. Read from the payload alone, so a
+    webhook's answer doesn't depend on which earlier events we received.
+    """
+    first_item = get_subscription_first_item(subscription)
+    period_start = (first_item or {}).get('current_period_start')
+    first_paid_term_start = subscription.get('trial_end') or subscription.get('start_date')
+    return bool(period_start and first_paid_term_start and period_start > first_paid_term_start)
 def get_subscription_period(subscription: dict) -> tuple[datetime | None, datetime | None]:
     """
     Return a Stripe subscription's ``(current_period_start, current_period_end)`` as aware UTC datetimes.
@@ -80,6 +122,10 @@ CAMPAIGN_SETTINGS_MAP = {
     ('paid_subscription_renewal_notice', 'teams'): 'BRAZE_ENTERPRISE_PROVISION_SUBSCRIPTION_RENEWAL_NOTICE_CAMPAIGN',
     ('renewal_reminder_40_day', 'teams'): 'BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID',
     ('renewal_reminder_72_hour', 'teams'): 'BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID',
+    ('renewal_cancellation_confirmation', 'teams'): 'BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID',
+    ('renewal_failed_payment', 'teams'): 'BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID',
+    ('renewal_receipt', 'teams'): 'BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID',
+    ('renewal_reinstatement', 'teams'): 'BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID',
 
     # Essentials campaigns (new)
     ('signup_confirmation', 'essentials'): 'BRAZE_ESSENTIALS_SIGNUP_CONFIRMATION_CAMPAIGN',
@@ -96,6 +142,10 @@ CAMPAIGN_SETTINGS_MAP = {
     ),
     ('renewal_reminder_40_day', 'essentials'): 'BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID',
     ('renewal_reminder_72_hour', 'essentials'): 'BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID',
+    ('renewal_cancellation_confirmation', 'essentials'): 'BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID',
+    ('renewal_failed_payment', 'essentials'): 'BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID',
+    ('renewal_receipt', 'essentials'): 'BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID',
+    ('renewal_reinstatement', 'essentials'): 'BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID',
 }
 
 
@@ -115,7 +165,8 @@ def get_campaign_id(email_type, ssp_product: 'SspProduct | None' = None):
             'trial_cancellation', 'trial_ended_cancellation', 'payment_receipt',
             'trial_end_subscription_started', 'billing_error',
             'paid_cancellation', 'paid_subscription_ended', 'paid_subscription_renewal_notice',
-            'renewal_reminder_40_day', 'renewal_reminder_72_hour'.
+            'renewal_reminder_40_day', 'renewal_reminder_72_hour', 'renewal_cancellation_confirmation',
+            'renewal_failed_payment', 'renewal_receipt', 'renewal_reinstatement'.
         ssp_product (SspProduct|None): The CheckoutIntent's product.
 
     Returns:

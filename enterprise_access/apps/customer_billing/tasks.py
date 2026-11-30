@@ -15,10 +15,13 @@ from django.db import OperationalError
 from enterprise_access.apps.api_client.braze_client import BrazeApiClient
 from enterprise_access.apps.api_client.lms_client import LmsApiClient
 from enterprise_access.apps.customer_billing.constants import (
+    ANNUAL_RENEWAL_GRACE_PERIOD,
     BRAZE_DATE_FORMAT_1,
     BRAZE_DATE_FORMAT_2,
     BRAZE_TIMESTAMP_FORMAT,
+    RENEWAL_REMINDER_LEAD_TIMES,
     CheckoutSegmentEvents,
+    StripeInvoiceBillingReason,
     StripeSubscriptionStatus
 )
 from enterprise_access.apps.customer_billing.models import CheckoutIntent, StripeEventSummary
@@ -41,6 +44,8 @@ from enterprise_access.apps.customer_billing.utils import (
     datetime_from_timestamp,
     get_campaign_id,
     get_product_type,
+    get_subscription_first_item,
+    get_subscription_term_line
     get_subscription_period
 )
 from enterprise_access.apps.provisioning.utils import validate_trial_subscription
@@ -61,6 +66,16 @@ def _format_currency_for_braze(amount_cents, suffix=''):
         suffix=suffix,
         include_currency_code=False,
     )
+
+
+def _get_card_display(payment_method_id):
+    """
+    Describe a saved payment method for an email, e.g. "Visa ending in 4242". Empty for anything but a card.
+    """
+    payment_method = get_stripe_payment_method(payment_method_id)
+    if payment_method.type != 'card':
+        return ''
+    return f'{payment_method.card.brand.capitalize()} ending in {payment_method.card.last4}'
 
 
 def _build_common_trigger_properties(ssp_product=None, organization_name=None, **extra):
@@ -452,7 +467,9 @@ def send_trial_ended_cancellation_email_task(checkout_intent_id: int):
     )
 
 
-def _send_paid_lifecycle_campaign(checkout_intent_id, email_type, email_description, **extra_properties):
+def _send_paid_lifecycle_campaign(
+    checkout_intent_id, email_type, email_description, *, with_billing_url=False, **extra_properties,
+):
     """
     Send a paid subscription lifecycle email to the enterprise admins.
 
@@ -565,6 +582,23 @@ def send_paid_subscription_renewal_notice_email_task(checkout_intent_id: int, in
     )
 
 
+def _format_price_per_license(invoice):
+    """
+    The price per license an invoice charges for the subscription's term: its term line's amount less that line's
+    discounts, so a coupon shows in it as it does in the invoice total. None without a term line or quantity.
+    """
+    line = get_subscription_term_line(invoice)
+    if not line or not line.get('quantity'):
+        return None
+    discount = sum(discount_amount['amount'] for discount_amount in line.get('discount_amounts') or [])
+    return format_cents_for_user_display(round((line['amount'] - discount) / line['quantity']))
+
+
+def _get_renewal_card_display(subscription):
+    """
+    Describe the payment method Stripe will charge at renewal: the subscription's own, else the Stripe customer's
+    default. None if there is neither. Blank if Stripe can't find it: the line is informative only, so a failed
+    lookup mustn't stop the reminder.
 def _get_renewal_payment_method_display(subscription):
     """
     Describe the payment method Stripe will charge at renewal: the subscription's own, else the Stripe customer's
@@ -612,6 +646,9 @@ def send_renewal_reminder_email_task(
         email_type (str): The reminder to send, a key of ``RENEWAL_REMINDER_LEAD_TIMES``.
         expected_period_end (int): Unix timestamp of the term end the command selected the subscription by.
     """
+    if email_type not in RENEWAL_REMINDER_LEAD_TIMES:
+        raise ValueError(f'Unknown renewal reminder email type: {email_type}')
+
     # Not get_stripe_subscription: its 60-second cache could hide a cancellation made just before this ran.
     subscription = stripe.Subscription.retrieve(stripe_subscription_id).to_dict()
     status = subscription.get('status')
@@ -652,6 +689,193 @@ def send_renewal_reminder_email_task(
             renewal_date + relativedelta(years=1), output_pattern=BRAZE_DATE_FORMAT_2,
         ),
         license_count=first_item.get('quantity'),
+        renewal_amount=format_cents_for_user_display(upcoming_invoice['amount_due']),
+        price_per_license=_format_price_per_license(upcoming_invoice),
+        payment_method=_get_renewal_card_display(subscription),
+        with_billing_url=True,
+    )
+
+
+def _format_braze_date(timestamp):
+    """A Unix timestamp as a date for a Braze email, e.g. "Jan 01, 2027"; None for a missing timestamp."""
+    if not timestamp:
+        return None
+    return format_datetime_obj(datetime_from_timestamp(timestamp), output_pattern=BRAZE_DATE_FORMAT_2)
+
+
+@shared_task(base=LoggedTaskWithRetry, autoretry_for=(*LoggedTaskWithRetry.autoretry_for, *TRANSIENT_STRIPE_ERRORS))
+def send_renewal_cancellation_confirmation_email_task(checkout_intent_id: int, stripe_subscription_id: str):
+    """
+    Send the renewal cancellation confirmation email when an admin cancels a paid subscription in a renewed term
+    (year 2 or later): it stays active until the term ends and won't renew. A first paid year gets
+    ``send_paid_cancellation_email_task`` instead.
+
+    The subscription is read again from Stripe, so nothing is sent if the cancellation was reversed after this
+    was queued.
+
+    Args:
+        checkout_intent_id (int): ID of the CheckoutIntent record
+        stripe_subscription_id (str): ID of the Stripe subscription scheduled to cancel
+    """
+    # Not get_stripe_subscription: its 60-second cache could hide a reinstatement made just before this ran.
+    subscription = stripe.Subscription.retrieve(stripe_subscription_id).to_dict()
+    first_item = get_subscription_first_item(subscription) or {}
+    ends_at = subscription.get('cancel_at') or (
+        first_item.get('current_period_end') if subscription.get('cancel_at_period_end') else None
+    )
+    if subscription.get('status') != StripeSubscriptionStatus.ACTIVE or not ends_at:
+        logger.info(
+            'Renewal cancellation email not sent: Stripe subscription %s is no longer scheduled to cancel '
+            '(status=%s)', stripe_subscription_id, subscription.get('status'),
+        )
+        return
+
+    _send_paid_lifecycle_campaign(
+        checkout_intent_id,
+        'renewal_cancellation_confirmation',
+        'renewal cancellation confirmation email',
+        period_end_date=_format_braze_date(ends_at),
+        license_count=first_item.get('quantity'),
+        with_billing_url=True,
+    )
+
+
+@shared_task(base=LoggedTaskWithRetry, autoretry_for=(*LoggedTaskWithRetry.autoretry_for, *TRANSIENT_STRIPE_ERRORS))
+def send_renewal_reinstatement_email_task(checkout_intent_id: int, stripe_subscription_id: str):
+    """
+    Send the renewal reinstatement email when an admin reverses the scheduled cancellation of a paid subscription in
+    a renewed term (year 2 or later). It confirms the subscription will renew, with the next renewal date and
+    amount. A first paid year gets ``send_paid_reinstatement_email_task`` instead.
+
+    The subscription is read again from Stripe, so nothing is sent if it was canceled again, or stopped being
+    active, after this was queued.
+
+    Args:
+        checkout_intent_id (int): ID of the CheckoutIntent record
+        stripe_subscription_id (str): ID of the reinstated Stripe subscription
+    """
+    # Not get_stripe_subscription: its 60-second cache could hide a cancellation made just before this ran.
+    subscription = stripe.Subscription.retrieve(stripe_subscription_id).to_dict()
+    status = subscription.get('status')
+    canceling = subscription.get('cancel_at') or subscription.get('cancel_at_period_end')
+    if status != StripeSubscriptionStatus.ACTIVE or canceling:
+        logger.info(
+            'Renewal reinstatement email not sent: Stripe subscription %s will not renew (status=%s)',
+            stripe_subscription_id, status,
+        )
+        return
+
+    first_item = get_subscription_first_item(subscription)
+    if not first_item or not first_item.get('current_period_end'):
+        logger.error(
+            'Renewal reinstatement email not sent: Stripe subscription %s has no current period',
+            stripe_subscription_id,
+        )
+        return
+    renewal_date = datetime_from_timestamp(first_item['current_period_end'])
+    # What Stripe will charge at renewal: licenses x price, less any coupon, plus pending invoice items.
+    upcoming_invoice = get_upcoming_invoice(subscription['customer'], stripe_subscription_id).to_dict()
+    _send_paid_lifecycle_campaign(
+        checkout_intent_id,
+        'renewal_reinstatement',
+        'renewal reinstatement email',
+        renewal_date=format_datetime_obj(renewal_date, output_pattern=BRAZE_DATE_FORMAT_2),
+        new_term_end_date=format_datetime_obj(
+            renewal_date + relativedelta(years=1), output_pattern=BRAZE_DATE_FORMAT_2,
+        ),
+        license_count=first_item.get('quantity'),
+        renewal_amount=format_cents_for_user_display(upcoming_invoice['amount_due']),
+        price_per_license=_format_price_per_license(upcoming_invoice),
+        payment_method=_get_renewal_card_display(subscription),
+        with_billing_url=True,
+    )
+
+
+@shared_task(base=LoggedTaskWithRetry, autoretry_for=(*LoggedTaskWithRetry.autoretry_for, *TRANSIENT_STRIPE_ERRORS))
+def send_renewal_failed_payment_email_task(checkout_intent_id: int, stripe_subscription_id: str):
+    """
+    Send the failed renewal payment email when a paid subscription's renewal charge fails and its grace week starts:
+    the current plan stays active for ``ANNUAL_RENEWAL_GRACE_PERIOD`` after the renewal date while Stripe retries.
+    Queued once, when the subscription turns ``past_due`` in a renewed term. Stripe's retries during the week don't
+    change the status again. A first paid year gets ``send_billing_error_email_task`` instead.
+
+    The subscription is read again from Stripe, so nothing is sent if the invoice was paid after this was queued.
+    If the failing invoice isn't the renewal invoice (e.g. a mid-term change), there is no grace week, so the
+    billing error email is sent instead.
+
+    Args:
+        checkout_intent_id (int): ID of the CheckoutIntent record
+        stripe_subscription_id (str): ID of the past due Stripe subscription
+    """
+    # Not get_stripe_subscription: its 60-second cache could hide a payment made just before this ran.
+    subscription = stripe.Subscription.retrieve(stripe_subscription_id, expand=['latest_invoice']).to_dict()
+    status = subscription.get('status')
+    if status != StripeSubscriptionStatus.PAST_DUE:
+        logger.info(
+            'Renewal failed payment email not sent: Stripe subscription %s is no longer past due (status=%s)',
+            stripe_subscription_id, status,
+        )
+        return
+
+    latest_invoice = subscription.get('latest_invoice') or {}
+    first_item = get_subscription_first_item(subscription) or {}
+    renewal_period_start = first_item.get('current_period_start')
+    is_renewal_invoice = latest_invoice.get('billing_reason') == StripeInvoiceBillingReason.SUBSCRIPTION_CYCLE
+    if not (is_renewal_invoice and renewal_period_start):
+        logger.info(
+            'Stripe subscription %s is past due on invoice %s (billing_reason=%s), not on its renewal invoice: '
+            'queuing the billing error email instead of the renewal failed payment email',
+            stripe_subscription_id, latest_invoice.get('id'), latest_invoice.get('billing_reason'),
+        )
+        send_billing_error_email_task.delay(checkout_intent_id=checkout_intent_id)
+        return
+
+    renewal_date = datetime_from_timestamp(renewal_period_start)
+    amount_due = latest_invoice.get('amount_due')
+    _send_paid_lifecycle_campaign(
+        checkout_intent_id,
+        'renewal_failed_payment',
+        'renewal failed payment email',
+        renewal_date=format_datetime_obj(renewal_date, output_pattern=BRAZE_DATE_FORMAT_2),
+        grace_end_date=format_datetime_obj(
+            renewal_date + ANNUAL_RENEWAL_GRACE_PERIOD, output_pattern=BRAZE_DATE_FORMAT_2,
+        ),
+        new_term_end_date=_format_braze_date(first_item.get('current_period_end')),
+        license_count=first_item.get('quantity'),
+        amount_due=format_cents_for_user_display(amount_due) if amount_due is not None else None,
+        invoice_url=latest_invoice.get('hosted_invoice_url'),
+        payment_method=_get_renewal_card_display(subscription),
+        with_billing_url=True,
+    )
+
+
+@shared_task(base=LoggedTaskWithRetry)
+def send_renewal_receipt_email_task(checkout_intent_id: int, invoice_data: dict):
+    """
+    Send the renewal receipt once a paid annual renewal is processed, i.e. next year's plan exists. It confirms the
+    charge and the new term. A renewal paid late in the grace week keeps its original term dates, so its payment
+    date can be after the renewal date. A first paid year gets ``send_payment_receipt_email`` instead.
+
+    Args:
+        checkout_intent_id (int): ID of the CheckoutIntent record
+        invoice_data (dict): The Stripe payload of the paid renewal invoice.
+    """
+    term_line = get_subscription_term_line(invoice_data) or {}
+    period = term_line.get('period') or {}
+    amount_paid = invoice_data.get('amount_paid')
+    _send_paid_lifecycle_campaign(
+        checkout_intent_id,
+        'renewal_receipt',
+        'renewal receipt email',
+        renewal_date=_format_braze_date(period.get('start')),
+        new_term_end_date=_format_braze_date(period.get('end')),
+        payment_date=_format_braze_date((invoice_data.get('status_transitions') or {}).get('paid_at')),
+        license_count=term_line.get('quantity'),
+        amount_paid=format_cents_for_user_display(amount_paid) if amount_paid is not None else None,
+        price_per_license=_format_price_per_license(invoice_data),
+        invoice_number=invoice_data.get('number'),
+        invoice_url=invoice_data.get('hosted_invoice_url'),
+        with_billing_url=True,
         renewal_amount=format_cents_for_user_display(upcoming_invoice.amount_due),
         payment_method=_get_renewal_payment_method_display(subscription),
     )
@@ -905,18 +1129,9 @@ def send_trial_ending_reminder_email_task(checkout_intent_id):
         )
         license_count = first_item.quantity
 
-        # Get payment method details with card brand
         payment_method_info = ""
         if subscription.default_payment_method:
-            payment_method = stripe.PaymentMethod.retrieve(
-                subscription.default_payment_method
-            )
-            if payment_method.type == "card":
-                brand = (
-                    payment_method.card.brand.capitalize()
-                )  # e.g., "Visa", "Mastercard"
-                last4 = payment_method.card.last4
-                payment_method_info = f"{brand} ending in {last4}"
+            payment_method_info = _get_card_display(subscription.default_payment_method)
 
         total_paid_amount_formatted = "$0.00 USD"
         if subscription.id:
