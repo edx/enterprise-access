@@ -166,7 +166,10 @@ class OpenAICallTests(TestCase):
         self.assertEqual((type(raised.exception), type(streamed.exception)), (expected, expected))
         self.assertNotIn('learner text', str(raised.exception))
 
-    @ddt.data(openai.APITimeoutError(request=mock.Mock()), openai.APIConnectionError(request=mock.Mock()))
+    @ddt.data(
+        openai.APITimeoutError(request=mock.Mock(headers={})),
+        openai.APIConnectionError(request=mock.Mock(headers={})),
+    )
     def test_timeouts_and_connection_errors_stay_retryable(self, error):
         self.client.chat.completions.create.side_effect = error
         with self.assertRaises(ModelError) as raised:
