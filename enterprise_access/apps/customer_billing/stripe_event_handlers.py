@@ -56,8 +56,6 @@ INVOICE_EVENT_TYPES = ('invoice.paid', 'invoice.created', 'invoice.payment_faile
 
 # How long a paid plan stays active past its end date while its annual renewal invoice is unpaid.
 ANNUAL_RENEWAL_GRACE_PERIOD = timedelta(days=7)
-# How far a paid renewal's effective date may be from the Stripe period it pays for.
-PAID_PERIOD_START_TOLERANCE = timedelta(days=1)
 # Stripe cancellation reasons for a subscription whose current period was not paid for.
 UNPAID_CANCELLATION_REASONS = ('payment_disputed', 'payment_failed')
 
@@ -318,7 +316,20 @@ def _get_deletion_time(subscription: dict):
     return datetime_from_timestamp(ended_at) if ended_at else timezone.now()
 
 
-def _current_period_was_paid(checkout_intent: CheckoutIntent, subscription: dict) -> bool:
+def _get_renewals_for_period(stripe_subscription_id: str, period_start):
+    """
+    Return the subscription's renewals for the Stripe period starting at ``period_start``.
+
+    Matches on the UTC date of the renewal's ``effective_date``. Both sides are UTC: ``effective_date__date``
+    because of USE_TZ=True and TIME_ZONE="UTC", and ``period_start`` because it comes from datetime_from_timestamp.
+    """
+    return SelfServiceSubscriptionRenewal.objects.filter(
+        stripe_subscription_id=stripe_subscription_id,
+        effective_date__date=period_start.date(),
+    )
+
+
+def _current_period_was_paid(subscription: dict) -> bool:
     """
     Return True if a processed renewal starts the subscription's current period, i.e. that period was paid.
 
@@ -328,12 +339,7 @@ def _current_period_was_paid(checkout_intent: CheckoutIntent, subscription: dict
     period_start = _get_current_period_bound(subscription, 'current_period_start')
     if not period_start:
         return False
-    return checkout_intent.renewals.filter(
-        processed_at__isnull=False,
-        effective_date__range=(
-            period_start - PAID_PERIOD_START_TOLERANCE, period_start + PAID_PERIOD_START_TOLERANCE,
-        ),
-    ).exists()
+    return _get_renewals_for_period(subscription['id'], period_start).filter(processed_at__isnull=False).exists()
 
 
 def _was_paid_up_when_deleted(checkout_intent: CheckoutIntent, previous_summary, subscription: dict) -> bool:
@@ -350,7 +356,7 @@ def _was_paid_up_when_deleted(checkout_intent: CheckoutIntent, previous_summary,
         return False
     if (subscription.get('cancellation_details') or {}).get('reason') in UNPAID_CANCELLATION_REASONS:
         return False
-    return _current_period_was_paid(checkout_intent, subscription)
+    return _current_period_was_paid(subscription)
 
 
 def _get_paid_access_end_after_early_deletion(subscription: dict, paid_up: bool):
@@ -1222,13 +1228,7 @@ class StripeEventHandler:
         invoice_period_start_dt = datetime_from_timestamp(invoice_period_start)
 
         # Find the renewal that matches this invoice's subscription and effective date
-        renewal = SelfServiceSubscriptionRenewal.objects.filter(
-            stripe_subscription_id=stripe_subscription_id,
-            # Safe comparison because both sides use a UTC date conversion.
-            # - `effective_date__date` uses UTC because of the django settings USE_TZ=True & TIME_ZONE="UTC".
-            # - `invoice_period_start_dt.date()` uses UTC because datetime_from_timestamp returns UTC.
-            effective_date__date=invoice_period_start_dt.date(),
-        ).first()
+        renewal = _get_renewals_for_period(stripe_subscription_id, invoice_period_start_dt).first()
 
         if not renewal:
             logger.warning(

@@ -1373,12 +1373,14 @@ class TestStripeEventHandler(TestCase):
     @ddt.data(
         # Renewal invoice created but not charged yet: Stripe has moved the period to the next term,
         # while the latest paid renewal started the previous one.
-        (-timedelta(days=365), timezone.now(), 'cancellation_requested'),
+        (-timedelta(days=365), timezone.now(), 'cancellation_requested', False),
         # Trial ended, first paid invoice not charged yet: its trial -> paid renewal is not processed.
-        (timedelta(0), None, 'cancellation_requested'),
+        (timedelta(0), None, 'cancellation_requested', False),
         # Paid period, but Stripe deleted the subscription over a disputed or failed payment.
-        (timedelta(0), timezone.now(), 'payment_disputed'),
-        (timedelta(0), timezone.now(), 'payment_failed'),
+        (timedelta(0), timezone.now(), 'payment_disputed', False),
+        (timedelta(0), timezone.now(), 'payment_failed', False),
+        # Only another subscription on the checkout intent has a processed renewal for this period.
+        (timedelta(0), timezone.now(), 'cancellation_requested', True),
     )
     @ddt.unpack
     @override_waffle_switch(SSP_PAID_RENEWAL, True)
@@ -1390,13 +1392,14 @@ class TestStripeEventHandler(TestCase):
         autospec=True,
     )
     def test_subscription_deleted_with_unpaid_current_period_ends_access_now(
-        self, effective_date_offset, processed_at, cancellation_reason,
+        self, effective_date_offset, processed_at, cancellation_reason, renewal_on_other_subscription,
         mock_lms_client, mock_send_cancelation_email,
     ):
         """
         An active subscription deleted before its period end keeps access only if that period was paid. If
-        it was not charged yet, or the deletion is for a disputed or failed payment, the current plan is
-        deactivated now, no cancel date is kept, and the finalization email gives the deletion time.
+        it was not charged yet, the deletion is for a disputed or failed payment, or the only renewal for
+        that period belongs to another subscription, the current plan is deactivated now, no cancel date is
+        kept, and the finalization email gives the deletion time.
         """
         mock_client = mock_lms_client.return_value
         mock_client.update_subscription_plan.return_value = {}
@@ -1404,7 +1407,7 @@ class TestStripeEventHandler(TestCase):
         current_period_start = timezone.now() - timedelta(minutes=30)
         renewal = SelfServiceSubscriptionRenewalFactory.create(
             checkout_intent=self.checkout_intent,
-            stripe_subscription_id=subscription_id,
+            stripe_subscription_id='sub_test_other' if renewal_on_other_subscription else subscription_id,
             prior_subscription_plan_uuid=uuid.uuid4(),
             renewed_subscription_plan_uuid=uuid.uuid4(),
             processed_at=processed_at,

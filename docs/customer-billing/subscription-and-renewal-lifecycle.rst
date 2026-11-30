@@ -221,8 +221,9 @@ On subscription deletion:
 * License Manager subscription plans are deactivated via ``cancel_all_future_plans()``. With the
   ``ssp_paid_renewal`` switch on, the current paid plan is kept (``include_processed=False``) only if the
   subscription was paid up or in a renewal grace period. Paid up means ``active``, not in a renewal grace period,
-  not deleted for a ``payment_disputed`` or ``payment_failed`` reason, and with a processed renewal whose
-  ``effective_date`` is within a day of the item's ``current_period_start``. That last check matters because
+  not deleted for a ``payment_disputed`` or ``payment_failed`` reason, and with a processed renewal for the same
+  Stripe subscription whose ``effective_date`` is on the UTC date of the item's ``current_period_start`` (the same
+  match ``invoice.created`` uses, see ADR 0035). That last check matters because
   Stripe moves the period to the next term before charging it (about an hour before a renewal charge, and at
   trial end), so ``active`` alone can mean an unpaid period. Otherwise, e.g. a ``past_due`` subscription after a
   failed mid-term invoice, every renewed plan is deactivated, as with the switch off. The same safe default applies

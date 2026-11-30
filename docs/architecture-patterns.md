@@ -269,6 +269,13 @@ view-only, but not under `SimpleHistoryAdmin` (django-simple-history 3.13). Its 
 `customer_billing.admin.ViewOnlyHistoryAdmin` makes every field read-only and refuses that POST. Use it for any
 view-only admin that keeps history, and test the POST to the version URL.
 
+### 29. Match a self-service renewal to a Stripe period with one helper
+
+A checkout intent can have more than one Stripe subscription, so a renewal belongs to a Stripe period only when it
+has the same `stripe_subscription_id` and its `effective_date` is on the period start's UTC date (ADR 0035). Use
+`stripe_event_handlers._get_renewals_for_period` for every such lookup instead of filtering
+`checkout_intent.renewals` by date, so all handlers agree on which renewal pays for which period.
+
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator
 - Use separate serializers for request/response
