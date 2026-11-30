@@ -43,6 +43,14 @@ def get_subscription_term_line(invoice: dict) -> dict | None:
     ), None)
 
 
+def get_subscription_first_item(subscription: dict) -> dict | None:
+    """
+    Return the first item of a subscription (a dict, as from ``Subscription.to_dict()``), or None if it has none.
+    """
+    items = (subscription.get('items') or {}).get('data') or []
+    return items[0] if items else None
+
+
 logger = logging.getLogger(__name__)
 
 

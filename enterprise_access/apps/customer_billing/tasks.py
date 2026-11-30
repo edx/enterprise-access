@@ -42,6 +42,7 @@ from enterprise_access.apps.customer_billing.utils import (
     datetime_from_timestamp,
     get_campaign_id,
     get_product_type,
+    get_subscription_first_item,
     get_subscription_term_line
 )
 from enterprise_access.apps.provisioning.utils import validate_trial_subscription
@@ -643,17 +644,17 @@ def send_renewal_reminder_email_task(checkout_intent_id: int, stripe_subscriptio
         )
         return
 
-    items = (subscription.get('items') or {}).get('data') or []
-    if not items or not items[0].get('current_period_end'):
+    first_item = get_subscription_first_item(subscription)
+    if not first_item or not first_item.get('current_period_end'):
         logger.error(
             'Renewal reminder email %s not sent: Stripe subscription %s has no current period',
             email_type, stripe_subscription_id,
         )
         return
-    first_item = items[0]
     renewal_date = datetime_from_timestamp(first_item['current_period_end'])
     # What Stripe will charge at renewal: licenses x price, less any coupon, plus pending invoice items.
-    upcoming_invoice = get_upcoming_invoice(subscription['customer'], stripe_subscription_id)
+    # The helpers read the invoice as a dict; a Stripe object has no dict.get.
+    upcoming_invoice = get_upcoming_invoice(subscription['customer'], stripe_subscription_id).to_dict()
     _send_paid_lifecycle_campaign(
         checkout_intent_id,
         email_type,
@@ -1008,8 +1009,7 @@ def send_trial_end_and_subscription_started_email_task(
     billing_amount = str(cents_to_dollars(amount_cents)) if amount_cents else None
     total_billing_amount = amount_cents * total_license if amount_cents and total_license else None
 
-    items = (subscription.get("items") or {}).get("data") or []
-    first_item = items[0] if items else {}
+    first_item = get_subscription_first_item(subscription) or {}
     period_start = first_item.get("current_period_start")
     period_end = first_item.get("current_period_end")
     subscription_start_period = None

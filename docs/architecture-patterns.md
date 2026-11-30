@@ -284,7 +284,9 @@ The `@stripe_cache()` getters (`get_stripe_subscription`, `get_upcoming_invoice`
 directly (see the cancel endpoint and `send_renewal_reminder_email_task`). The key holds every argument
 (`stripe_<function>_<first>:<rest>`), so each of a customer's subscriptions gets its own upcoming invoice; a
 one-argument key stays `stripe_<function>_<id>`, which the billing views rebuild to drop a cached customer. In tests,
-patch the getter, or patch the `stripe.<Resource>` call to return plain data and clear `TieredCache` before and after.
+patch the getter, or patch the `stripe.<Resource>` call to return a real object built with
+`stripe.<Resource>.construct_from(data, stripe.api_key)`, not a plain dict. A dict has `.get` where a `StripeObject`
+doesn't, so it hides that bug, and it has no `.to_dict()`. Clear `TieredCache` before and after.
 
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator

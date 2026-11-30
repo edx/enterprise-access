@@ -572,13 +572,15 @@ class TestSendRenewalReminderEmailTask(TestCase):
         TieredCache.dangerous_clear_all_tiers()
         self.addCleanup(TieredCache.dangerous_clear_all_tiers)
         self.mock_create_preview = self.enterContext(mock.patch('stripe.Invoice.create_preview'))
-        self.mock_create_preview.return_value = {'amount_due': 1085000, 'lines': {'data': [
-            {'parent': {'type': 'invoice_item_details'}, 'amount': 5000, 'quantity': 1},
-            {
-                'parent': {'type': SUBSCRIPTION_ITEM_TYPE, 'subscription_item_details': {'proration': False}},
-                'amount': 1200000, 'quantity': 10, 'discount_amounts': [{'amount': 120000}],
-            },
-        ]}}
+        self.mock_create_preview.return_value = stripe.Invoice.construct_from({
+            'amount_due': 1085000, 'lines': {'data': [
+                {'parent': {'type': 'invoice_item_details'}, 'amount': 5000, 'quantity': 1},
+                {
+                    'parent': {'type': SUBSCRIPTION_ITEM_TYPE, 'subscription_item_details': {'proration': False}},
+                    'amount': 1200000, 'quantity': 10, 'discount_amounts': [{'amount': 120000}],
+                },
+            ]},
+        }, stripe.api_key)
         self.mock_get_customer = self.enterContext(mock.patch(f'{tasks_path}.get_stripe_customer'))
         self.mock_payment_method = self.enterContext(mock.patch(f'{tasks_path}.get_stripe_payment_method'))
         self.mock_payment_method.return_value = mock.Mock(type='card', card=mock.Mock(brand='visa', last4='1234'))
@@ -708,7 +710,9 @@ class TestSendRenewalReminderEmailTask(TestCase):
         """Two subscriptions on one Stripe customer renew together; each email has its own invoice's amount."""
         self.mock_get_subscription.side_effect = lambda subscription_id: self._subscription(id=subscription_id)
         amounts_due = {'sub_academy_a': 1080000, 'sub_academy_b': 500000}
-        self.mock_create_preview.side_effect = lambda customer, subscription: {'amount_due': amounts_due[subscription]}
+        self.mock_create_preview.side_effect = lambda customer, subscription: stripe.Invoice.construct_from(
+            {'amount_due': amounts_due[subscription]}, stripe.api_key,
+        )
 
         for subscription_id in amounts_due:
             send_renewal_reminder_email_task(self.checkout_intent.id, subscription_id, 'renewal_reminder_40_day')
