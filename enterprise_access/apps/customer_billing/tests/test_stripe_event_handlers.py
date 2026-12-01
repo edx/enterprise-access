@@ -1796,6 +1796,37 @@ class TestStripeEventHandler(TestCase):
         renewal.refresh_from_db()
         self.assertIsNone(renewal.subscription_cancel_at)
 
+    @mock.patch(f'{HANDLERS_MODULE}._handle_subscription_updated_status_updates')
+    def test_subscription_updated_canceled_status_keeps_cancellation_state(self, _mock_status_updates):
+        """
+        An update for a subscription that no longer exists (status canceled) doesn't sync the cancellation state:
+        it must not mark the deleted subscription's renewals as not canceled or clear their cancel date.
+        """
+        subscription_id = 'sub_test_updated_after_cancel'
+        cancel_at = datetime_from_timestamp(1900000000)
+        renewal = SelfServiceSubscriptionRenewalFactory.create(
+            checkout_intent=self.checkout_intent,
+            stripe_subscription_id=subscription_id,
+            is_canceled=True,
+            subscription_cancel_at=cancel_at,
+        )
+        self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.ACTIVE,
+        )
+
+        StripeEventHandler.dispatch(self._create_mock_stripe_event(
+            'customer.subscription.updated',
+            {
+                'id': subscription_id, 'object': 'subscription', 'status': StripeSubscriptionStatus.CANCELED,
+                'metadata': self._create_mock_stripe_subscription(self.checkout_intent),
+            },
+        ))
+
+        renewal.refresh_from_db()
+        self.assertTrue(renewal.is_canceled)
+        self.assertEqual(renewal.subscription_cancel_at, cancel_at)
+
     @mock.patch(f'{HANDLERS_MODULE}.send_billing_error_email_task')
     @mock.patch(f'{HANDLERS_MODULE}.cancel_all_future_plans')
     def test_subscription_updated_redoes_failed_past_due_transition(self, mock_cancel, mock_billing_error_email):
