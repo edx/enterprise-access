@@ -6,6 +6,7 @@ import datetime
 from unittest import mock
 from uuid import uuid4
 
+import ddt
 from django.conf import settings
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -15,7 +16,8 @@ from enterprise_access.apps.customer_billing.utils import (
     datetime_from_timestamp,
     get_campaign_id,
     get_default_ssp_price_lookup_key,
-    get_product_type
+    get_product_type,
+    get_subscription_period
 )
 
 
@@ -56,6 +58,36 @@ class TestCustomerBillingUtils(TestCase):
         self.assertIsInstance(dt, datetime.datetime)
         self.assertTrue(timezone.is_aware(dt))
         self.assertEqual(dt.date(), expected.date())
+
+
+@ddt.ddt
+class TestGetSubscriptionPeriod(TestCase):
+    """
+    Tests for get_subscription_period.
+    """
+
+    @ddt.data(
+        # Both bounds on the first item.
+        {
+            'subscription': {
+                'items': {'data': [{'current_period_start': 1767225600, 'current_period_end': 1798761600}]},
+            },
+            'expected': (datetime_from_timestamp(1767225600), datetime_from_timestamp(1798761600)),
+        },
+        # The item leaves out the start.
+        {
+            'subscription': {'items': {'data': [{'current_period_end': 1798761600}]}},
+            'expected': (None, datetime_from_timestamp(1798761600)),
+        },
+        # No items in the list.
+        {'subscription': {'items': {'data': []}}, 'expected': (None, None)},
+        # No items key, e.g. a trimmed webhook payload.
+        {'subscription': {}, 'expected': (None, None)},
+    )
+    @ddt.unpack
+    def test_get_subscription_period(self, subscription, expected):
+        """The period comes from the first subscription item, with None for anything missing."""
+        self.assertEqual(get_subscription_period(subscription), expected)
 
 
 class TestGetDefaultSspPriceLookupKey(TestCase):

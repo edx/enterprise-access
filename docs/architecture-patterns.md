@@ -294,6 +294,14 @@ before `transaction.atomic()` opens, so the lock is never held across a network 
 - **Testing:** under `TestCase`, `connection.in_atomic_block` is always `True`; use a `TransactionTestCase` and record
   `connection.in_atomic_block` from the mocked client to prove the call happened outside the block. Example:
   `customer_billing/top_up_fulfillment.py`, `docs/references/learner_credit_top_ups.md`.
+### 29. Match a self-service renewal to a Stripe period with one helper
+
+A checkout intent can have more than one Stripe subscription, so a renewal belongs to a Stripe period only when it
+has the same `stripe_subscription_id` and its `effective_date` is on the period start's UTC date (ADR 0035). Use
+`SelfServiceSubscriptionRenewal.for_stripe_period()` for every such lookup instead of filtering
+`checkout_intent.renewals` by date, so all handlers agree on which renewal pays for which period. Read the period
+from a Stripe subscription payload with `customer_billing.utils.get_subscription_period()`: Stripe puts it on the
+subscription item, not the subscription.
 
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator

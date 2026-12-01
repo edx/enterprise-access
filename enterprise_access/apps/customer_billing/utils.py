@@ -22,6 +22,22 @@ def datetime_from_timestamp(timestamp: Union[int, float]) -> datetime:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
 
+def get_subscription_period(subscription: dict) -> tuple[datetime | None, datetime | None]:
+    """
+    Return a Stripe subscription's ``(current_period_start, current_period_end)`` as aware UTC datetimes.
+
+    Stripe reports the billing period on the subscription item, not the subscription. Either value is None
+    when the payload has no items or the item leaves it out.
+    """
+    items = (subscription.get('items') or {}).get('data') or []
+    item = items[0] if items else {}
+    start, end = item.get('current_period_start'), item.get('current_period_end')
+    return (
+        datetime_from_timestamp(start) if start else None,
+        datetime_from_timestamp(end) if end else None,
+    )
+
+
 logger = logging.getLogger(__name__)
 
 
