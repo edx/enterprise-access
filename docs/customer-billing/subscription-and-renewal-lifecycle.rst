@@ -230,15 +230,15 @@ On subscription deletion:
   when EA has no earlier subscription event for it (unknown last status) or the payload has no subscription items
   (unknown current period). Without ``ended_at``, the deletion time is when the webhook is processed.
 * ``SelfServiceSubscriptionRenewal`` records are updated: ``is_canceled=True``, ``subscription_cancel_at=None``
-  (switch off). With the ``ssp_paid_renewal`` switch on, a subscription that was ``active`` keeps a cancel date
-  instead: Stripe's ``ended_at`` for a deletion at the period end, or the period end for an early deletion (below).
+  (switch off). With the ``ssp_paid_renewal`` switch on, a subscription that was paid up (as defined above) keeps a
+  cancel date instead: Stripe's ``ended_at`` for a deletion at the period end, or the period end for an early deletion (below).
   The admin portal card reads it as ``canceled_date`` and shows the expired paid plan as *Canceled*; clearing it
   would show *Ended*, as if the plan had never been cancelled.
 * Cancellation reason/feedback is tracked to Segment analytics
 
 **Early deletion** (ENT-11534; switch on only). Stripe can delete a subscription before its
-``current_period_end``, e.g. an immediate cancel in the Stripe Dashboard. When the subscription was ``active``
-(a paid term) before the deletion:
+``current_period_end``, e.g. an immediate cancel in the Stripe Dashboard. When the subscription was paid up (as
+defined above) before the deletion:
 
 * The current paid plan is **not** deactivated: its renewal was processed, so ``cancel_all_future_plans()``
   leaves it alone. Learners keep access until the plan's ``expiration_date``, then License Manager moves
@@ -255,7 +255,17 @@ is cleared as before. In the lapsed-grace case year 1 is still not deactivated; 
 the grace end (see ``docs/references/ssp_annual_renewals.md``), and License Manager expires it then.
 
 *Gotcha:* "keeps access until period end" relies on the License Manager plan's ``expiration_date`` matching Stripe's
-``current_period_end``. EA does not write it on cancellation.
+``current_period_end``. EA does not write it on cancellation; it matches because of how the plans are created:
+
+* First paid plan: provisioning starts it at the trial plan's expiration (Stripe's ``trial_end``, from the trial
+  invoice's line period) and ends it at the ``expiration_date`` Salesforce sends, or one year later when none is sent.
+  Stripe's first paid period is the year after ``trial_end``.
+* Later paid plans: ``_process_annual_renewal()`` sets ``renewed_expiration_date`` to the renewal invoice line's
+  ``period.end``, i.e. Stripe's ``current_period_end``.
+* A mid-term seat change is invoiced with ``proration_behavior='always_invoice'``, which does not move the billing
+  cycle anchor, so ``current_period_end`` stays the same; EA does not change the plan's dates for it either.
+
+If they ever differ, access ends on the plan's ``expiration_date``, while the portal and emails show Stripe's date.
 
 *Braze Emails:*
 

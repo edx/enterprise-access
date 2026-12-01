@@ -33,7 +33,12 @@ from enterprise_access.apps.customer_billing.stripe_api import (
     get_stripe_subscription,
     get_stripe_trialing_subscription
 )
-from enterprise_access.apps.customer_billing.utils import datetime_from_timestamp, get_campaign_id, get_product_type
+from enterprise_access.apps.customer_billing.utils import (
+    datetime_from_timestamp,
+    get_campaign_id,
+    get_product_type,
+    get_subscription_period
+)
 from enterprise_access.apps.provisioning.utils import validate_trial_subscription
 from enterprise_access.apps.track.segment import SEGMENT_DELIVERY_ERRORS, track_event_or_raise
 from enterprise_access.tasks import LoggedTaskWithRetry
@@ -900,16 +905,13 @@ def send_trial_end_and_subscription_started_email_task(
     billing_amount = str(cents_to_dollars(amount_cents)) if amount_cents else None
     total_billing_amount = amount_cents * total_license if amount_cents and total_license else None
 
-    items = (subscription.get("items") or {}).get("data") or []
-    first_item = items[0] if items else {}
-    period_start = first_item.get("current_period_start")
-    period_end = first_item.get("current_period_end")
+    period_start, period_end = get_subscription_period(subscription)
     subscription_start_period = None
     subscription_end_period = None
     next_payment_date = None
     if period_start and period_end:
-        subscription_start_period = format_datetime_obj(datetime_from_timestamp(period_start), BRAZE_TIMESTAMP_FORMAT)
-        subscription_end_period = format_datetime_obj(datetime_from_timestamp(period_end), BRAZE_TIMESTAMP_FORMAT)
+        subscription_start_period = format_datetime_obj(period_start, BRAZE_TIMESTAMP_FORMAT)
+        subscription_end_period = format_datetime_obj(period_end, BRAZE_TIMESTAMP_FORMAT)
         next_payment_date = subscription_end_period
 
     organization_name = checkout_intent.enterprise_name

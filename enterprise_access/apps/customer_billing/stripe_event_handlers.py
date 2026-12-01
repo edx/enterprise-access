@@ -45,7 +45,7 @@ from enterprise_access.apps.customer_billing.tasks import (
     send_trial_ending_reminder_email_task,
     send_trial_reinstatement_email_task
 )
-from enterprise_access.apps.customer_billing.utils import datetime_from_timestamp
+from enterprise_access.apps.customer_billing.utils import datetime_from_timestamp, get_subscription_period
 from enterprise_access.apps.track.segment import track_event
 from enterprise_access.toggles import ssp_paid_renewal_enabled
 
@@ -294,39 +294,10 @@ def cancel_all_future_plans(checkout_intent, include_processed=True):
     return deactivated
 
 
-def _get_current_period_bound(subscription: dict, bound: str):
-    """
-    Return the subscription's ``current_period_start`` or ``current_period_end`` as an aware datetime, or None.
-
-    Stripe reports the billing period on the subscription item, not the subscription.
-    """
-    items = (subscription.get('items') or {}).get('data') or []
-    timestamp = items[0].get(bound) if items else None
-    return datetime_from_timestamp(timestamp) if timestamp else None
-
-
-def _get_current_period_end(subscription: dict):
-    """Return the subscription's current period end as an aware datetime, or None."""
-    return _get_current_period_bound(subscription, 'current_period_end')
-
-
-def _get_deletion_time(subscription: dict):
+def _get_deletion_time(subscription: dict) -> datetime:
     """Return when Stripe ended the subscription, falling back to now."""
     ended_at = subscription.get('ended_at')
     return datetime_from_timestamp(ended_at) if ended_at else timezone.now()
-
-
-def _get_renewals_for_period(stripe_subscription_id: str, period_start):
-    """
-    Return the subscription's renewals for the Stripe period starting at ``period_start``.
-
-    Matches on the UTC date of the renewal's ``effective_date``. Both sides are UTC: ``effective_date__date``
-    because of USE_TZ=True and TIME_ZONE="UTC", and ``period_start`` because it comes from datetime_from_timestamp.
-    """
-    return SelfServiceSubscriptionRenewal.objects.filter(
-        stripe_subscription_id=stripe_subscription_id,
-        effective_date__date=period_start.date(),
-    )
 
 
 def _current_period_was_paid(subscription: dict) -> bool:
@@ -336,10 +307,11 @@ def _current_period_was_paid(subscription: dict) -> bool:
     Stripe moves the period to the next term before charging it: about an hour before a renewal invoice is
     charged, and at trial end before the first paid invoice is charged.
     """
-    period_start = _get_current_period_bound(subscription, 'current_period_start')
+    period_start, _ = get_subscription_period(subscription)
     if not period_start:
         return False
-    return _get_renewals_for_period(subscription['id'], period_start).filter(processed_at__isnull=False).exists()
+    renewals = SelfServiceSubscriptionRenewal.for_stripe_period(subscription['id'], period_start)
+    return renewals.filter(processed_at__isnull=False).exists()
 
 
 def _was_paid_up_when_deleted(checkout_intent: CheckoutIntent, previous_summary, subscription: dict) -> bool:
@@ -359,7 +331,7 @@ def _was_paid_up_when_deleted(checkout_intent: CheckoutIntent, previous_summary,
     return _current_period_was_paid(subscription)
 
 
-def _get_paid_access_end_after_early_deletion(subscription: dict, paid_up: bool):
+def _get_paid_access_end_after_early_deletion(subscription: dict, paid_up: bool) -> datetime | None:
     """
     Return when paid access ends for a paid-up subscription Stripe deleted before its period end, or None.
 
@@ -367,13 +339,15 @@ def _get_paid_access_end_after_early_deletion(subscription: dict, paid_up: bool)
     """
     if not paid_up:
         return None
-    current_period_end = _get_current_period_end(subscription)
+    _, current_period_end = get_subscription_period(subscription)
     if current_period_end and current_period_end > _get_deletion_time(subscription):
         return current_period_end
     return None
 
 
-def _get_cancel_date_after_deletion(subscription: dict, paid_up: bool, access_ends_at):
+def _get_cancel_date_after_deletion(
+    subscription: dict, paid_up: bool, access_ends_at: datetime | None,
+) -> datetime | None:
     """
     Return the cancel date to keep on the renewals after a deletion, or None to clear it.
 
@@ -1228,7 +1202,9 @@ class StripeEventHandler:
         invoice_period_start_dt = datetime_from_timestamp(invoice_period_start)
 
         # Find the renewal that matches this invoice's subscription and effective date
-        renewal = _get_renewals_for_period(stripe_subscription_id, invoice_period_start_dt).first()
+        renewal = SelfServiceSubscriptionRenewal.for_stripe_period(
+            stripe_subscription_id, invoice_period_start_dt,
+        ).first()
 
         if not renewal:
             logger.warning(

@@ -411,21 +411,29 @@ class StripeSubscriptionPlanInfoTests(APITest):
             'detail': ErrorDetail(string='Missing: stripe_event_summary.has_read_access', code='permission_denied'),
         }
 
-    def test_get_stripe_subscription_plan_info_missing_subscription_plan_uuid(self):
+    @ddt.data(
+        # No query param at all.
+        {'query_string': ''},
+        # The param is present but empty.
+        {'query_string': '?subscription_plan_uuid='},
+    )
+    @ddt.unpack
+    def test_get_stripe_subscription_plan_info_missing_subscription_plan_uuid(self, query_string):
         self.set_jwt_cookie([{
             'system_wide_role': SYSTEM_ENTERPRISE_ADMIN_ROLE,
             'context': self.enterprise_uuid,
         }])
 
-        url = reverse('api:v1:stripe-event-summary-get-stripe-subscription-plan-info')
+        url = reverse('api:v1:stripe-event-summary-get-stripe-subscription-plan-info') + query_string
         response = self.client.get(url)
 
         assert response.status_code == 400
         assert response.data[0] == 'subscription_plan_uuid query param is required'
 
     @ddt.data(
+        # Every stripe-event-summary endpoint, with values that are not uuids.
         *[
-            (url_name, value)
+            {'url_name': url_name, 'value': value}
             for url_name in (
                 'api:v1:stripe-event-summary-get-stripe-subscription-plan-info',
                 'api:v1:stripe-event-summary-first-upcoming-invoice-amount-due',
@@ -449,17 +457,6 @@ class StripeSubscriptionPlanInfoTests(APITest):
 
         assert response.status_code == 400
         assert 'subscription_plan_uuid' in response.data
-
-    def test_get_stripe_subscription_plan_info_empty_subscription_plan_uuid(self):
-        self.set_jwt_cookie([{
-            'system_wide_role': SYSTEM_ENTERPRISE_ADMIN_ROLE,
-            'context': self.enterprise_uuid,
-        }])
-        url = reverse('api:v1:stripe-event-summary-get-stripe-subscription-plan-info') + '?subscription_plan_uuid='
-        response = self.client.get(url)
-
-        assert response.status_code == 400
-        assert response.data[0] == 'subscription_plan_uuid query param is required'
 
     def test_get_stripe_subscription_plan_info_old_url_passthrough(self):
         self.set_jwt_cookie([{
@@ -506,17 +503,32 @@ class StripeSubscriptionPlanInfoTests(APITest):
         assert response.data['canceled_date'] == '2022-03-01T00:00:00Z'
         assert response.data['is_canceled'] is False
 
-    @ddt.data(False, True)
-    @override_waffle_switch(SSP_PAID_RENEWAL, True)
-    def test_get_stripe_subscription_plan_info_first_paid_plan(self, hex_uuid):
+    @ddt.data(
+        # Switch on, the enterprise's admin: found through the trial->paid renewal.
+        {'switch_on': True, 'role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': 'own', 'expected_status': 200},
+        # Same, with the uuid sent without hyphens.
+        {
+            'switch_on': True, 'role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': 'own', 'hex_uuid': True,
+            'expected_status': 200,
+        },
+        # Switch on, an operator.
+        {'switch_on': True, 'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': 'all', 'expected_status': 200},
+        # Switch on, another enterprise's admin: access is checked against the renewal's enterprise.
+        {'switch_on': True, 'role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': 'other', 'expected_status': 403},
+        # Switch off: the plan is not looked up through its renewal, so no enterprise is found, as before.
+        {'switch_on': False, 'role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': 'own', 'expected_status': 403},
+        {'switch_on': False, 'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': 'own', 'expected_status': 403},
+    )
+    @ddt.unpack
+    def test_get_stripe_subscription_plan_info_first_paid_plan(
+        self, switch_on, role, context, expected_status, hex_uuid=False,
+    ):
         """
-        The first paid plan has no event summaries of its own (they carry the trial plan's uuid), so its
-        enterprise and cancellation come from the trial->paid renewal. The uuid may also be sent without hyphens.
+        The first paid plan has no event summaries of its own (they carry the trial plan's uuid), so with the
+        ssp_paid_renewal switch on, its enterprise and cancellation come from the trial->paid renewal.
         """
-        self.set_jwt_cookie([{
-            'system_wide_role': SYSTEM_ENTERPRISE_ADMIN_ROLE,
-            'context': self.enterprise_uuid,
-        }])
+        contexts = {'own': self.enterprise_uuid, 'other': str(uuid.uuid4()), 'all': ALL_ACCESS_CONTEXT}
+        self.set_jwt_cookie([{'system_wide_role': role, 'context': contexts[context]}])
         self.self_service_renewal.subscription_cancel_at = datetime(2022, 3, 1, 0, 0, 0, tzinfo=tz.utc)
         self.self_service_renewal.save(update_fields=['subscription_cancel_at'])
 
@@ -524,92 +536,20 @@ class StripeSubscriptionPlanInfoTests(APITest):
         query_params = {'subscription_plan_uuid': uuid.UUID(plan_uuid).hex if hex_uuid else plan_uuid}
         url = reverse('api:v1:stripe-event-summary-get-stripe-subscription-plan-info')
         url += f"?{urlencode(query_params)}"
-        response = self.client.get(url)
+        with override_waffle_switch(SSP_PAID_RENEWAL, switch_on):
+            response = self.client.get(url)
 
-        assert response.status_code == 200
-        assert response.data == {
-            'canceled_date': '2022-03-01T00:00:00Z',
-            'currency': None,
-            'upcoming_invoice_amount_due': None,
-            'checkout_intent_uuid': str(self.checkout_intent.uuid),
-            'is_canceled': False,
-            # Not the plan itself: the admin portal hides a plan that another plan renews into.
-            'renewed_subscription_plan_uuid': None,
-        }
-
-    @override_waffle_switch(SSP_PAID_RENEWAL, True)
-    def test_get_stripe_subscription_plan_info_first_paid_plan_other_enterprise_admin(self):
-        """
-        Access to the first paid plan is checked against the renewal's enterprise.
-        """
-        self.set_jwt_cookie([{
-            'system_wide_role': SYSTEM_ENTERPRISE_ADMIN_ROLE,
-            'context': str(uuid.uuid4()),
-        }])
-        query_params = {'subscription_plan_uuid': self.renewed_subscription_plan_uuid}
-        url = reverse('api:v1:stripe-event-summary-get-stripe-subscription-plan-info')
-        url += f"?{urlencode(query_params)}"
-        response = self.client.get(url)
-
-        assert response.status_code == 403
-
-    @override_waffle_switch(SSP_PAID_RENEWAL, False)
-    def test_get_stripe_subscription_plan_info_first_paid_plan_switch_off(self):
-        """
-        With the ssp_paid_renewal switch off, the first paid plan is not found through its renewal, so the
-        endpoint returns 403, as before.
-        """
-        self.set_jwt_cookie([{
-            'system_wide_role': SYSTEM_ENTERPRISE_ADMIN_ROLE,
-            'context': self.enterprise_uuid,
-        }])
-        self.self_service_renewal.subscription_cancel_at = datetime(2022, 3, 1, 0, 0, 0, tzinfo=tz.utc)
-        self.self_service_renewal.save(update_fields=['subscription_cancel_at'])
-
-        query_params = {'subscription_plan_uuid': self.renewed_subscription_plan_uuid}
-        url = reverse('api:v1:stripe-event-summary-get-stripe-subscription-plan-info')
-        url += f"?{urlencode(query_params)}"
-        response = self.client.get(url)
-
-        assert response.status_code == 403
-
-    @override_waffle_switch(SSP_PAID_RENEWAL, False)
-    def test_get_stripe_subscription_plan_info_first_paid_plan_switch_off_operator(self):
-        """
-        With the ssp_paid_renewal switch off, even an operator gets a 403 for the first paid plan, as before:
-        no enterprise is found for the plan.
-        """
-        self.set_jwt_cookie([{
-            'system_wide_role': SYSTEM_ENTERPRISE_OPERATOR_ROLE,
-            'context': self.enterprise_uuid,
-        }])
-        query_params = {'subscription_plan_uuid': self.renewed_subscription_plan_uuid}
-        url = reverse('api:v1:stripe-event-summary-get-stripe-subscription-plan-info')
-        url += f"?{urlencode(query_params)}"
-        response = self.client.get(url)
-
-        assert response.status_code == 403
-
-    @override_waffle_switch(SSP_PAID_RENEWAL, True)
-    def test_get_stripe_subscription_plan_info_first_paid_plan_switch_on_operator(self):
-        """
-        With the ssp_paid_renewal switch on, an operator gets the first paid plan's cancellation from its renewal.
-        """
-        self.set_jwt_cookie([{
-            'system_wide_role': SYSTEM_ENTERPRISE_OPERATOR_ROLE,
-            'context': ALL_ACCESS_CONTEXT,
-        }])
-        self.self_service_renewal.subscription_cancel_at = datetime(2022, 3, 1, 0, 0, 0, tzinfo=tz.utc)
-        self.self_service_renewal.save(update_fields=['subscription_cancel_at'])
-
-        query_params = {'subscription_plan_uuid': self.renewed_subscription_plan_uuid}
-        url = reverse('api:v1:stripe-event-summary-get-stripe-subscription-plan-info')
-        url += f"?{urlencode(query_params)}"
-        response = self.client.get(url)
-
-        assert response.status_code == 200
-        assert response.data['canceled_date'] == '2022-03-01T00:00:00Z'
-        assert response.data['checkout_intent_uuid'] == str(self.checkout_intent.uuid)
+        assert response.status_code == expected_status
+        if expected_status == 200:
+            assert response.data == {
+                'canceled_date': '2022-03-01T00:00:00Z',
+                'currency': None,
+                'upcoming_invoice_amount_due': None,
+                'checkout_intent_uuid': str(self.checkout_intent.uuid),
+                'is_canceled': False,
+                # Not the plan itself: the admin portal hides a plan that another plan renews into.
+                'renewed_subscription_plan_uuid': None,
+            }
 
     @override_waffle_switch(SSP_PAID_RENEWAL, True)
     def test_get_stripe_subscription_plan_info_year_one_plan_after_paid_renewal(self):
