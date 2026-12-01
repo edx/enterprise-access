@@ -292,6 +292,14 @@ class SubsidyRequestCustomerConfiguration(TimeStampedModel):
         null=True,
     )
 
+    enable_multi_plan_funding = models.BooleanField(
+        default=False,
+        help_text=_(
+            "Whether this enterprise can fund an enrollment from more than one learner credit budget. "
+            "Also requires the enterprise_access.multi_plan_funding waffle switch to be on."
+        ),
+    )
+
     history = HistoricalRecords()
 
     @property
