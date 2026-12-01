@@ -282,7 +282,11 @@ before `transaction.atomic()` opens, so the lock is never held across a network 
   write, so it is safe to retry.
 - **A validation failure may be a race, not a real failure.** The rows read under the lock can include a change whose
   remote counterpart landed after your read (e.g. another top-up's spend-limit raise, without its deposit). Let the
-  block roll back, read the remote data again, and treat the failure as retryable if it changed.
+  block roll back, read the remote data again, and treat the failure as retryable if it changed. Only the check that
+  uses the remote data can fail this way: `full_clean()` keys its errors by field, so when that field (`spend_limit`)
+  isn't among them, another validator failed and a retry would fail the same way.
+- **Don't rely on the model's validation to refuse an unusable row.** `clean_spend_limit()` skips inactive budgets,
+  and nothing refuses a retired one, so check `policy.is_redemption_enabled` under the lock yourself.
 - **Lock rows in one fixed order** (e.g. the policy, then the top-up) and re-check the state under the lock, since the
   record may have moved while you were reading.
 - **Call it outside any transaction.** Inside one, the block is a savepoint, and InnoDB keeps its row locks after the

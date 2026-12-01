@@ -58,6 +58,8 @@ def fulfill_spend_limit_step(top_up: LearnerCreditTopUp) -> bool:
        so two steps for one budget can't deadlock), raises ``spend_limit`` and moves the top-up to
        ``fulfilled``. ``save()`` reads the record cached in step 1, so the block makes no network
        call. A policy with no ``spend_limit`` is left unchanged, and both audit fields stay null.
+       An inactive or retired policy is refused: nobody can spend from it, and ``clean_spend_limit()``
+       doesn't validate an inactive one.
     3. If the raised spend limit fails validation, the block rolls back, and the subsidy is read
        again to tell a real failure from a race (see ``_validation_failure()``).
 
@@ -72,8 +74,9 @@ def fulfill_spend_limit_step(top_up: LearnerCreditTopUp) -> bool:
         RetryableFulfillmentError: the subsidy record couldn't be read (an HTTP error, a connection
             error or a timeout), or the raised spend limit failed validation but the subsidy's
             ``total_deposits`` grew while this run held no lock. Nothing was changed.
-        NonRetryableFulfillmentError: the raised spend limit failed the policy's validation, and
-            the subsidy's ``total_deposits`` hadn't changed. Nothing was changed.
+        NonRetryableFulfillmentError: the policy is inactive or retired; or the raised spend limit
+            failed the policy's validation and the subsidy's ``total_deposits`` hadn't changed; or
+            another of the policy's validators failed. Nothing was changed.
     """
     top_up.refresh_from_db()
     if top_up.state != LearnerCreditTopUpState.DEPOSITED:
@@ -95,6 +98,16 @@ def fulfill_spend_limit_step(top_up: LearnerCreditTopUp) -> bool:
                     top_up.uuid, top_up.state,
                 )
                 return False
+            if not policy.is_redemption_enabled:
+                # Fulfilled, the top-up would hide funds nobody can spend. Left deposited, it pages on-call, and a
+                # re-run succeeds once the budget is reactivated.
+                logger.error(
+                    'Not raising the spend_limit of policy %s for LearnerCreditTopUp %s: active=%s, retired=%s.',
+                    policy.uuid, top_up.uuid, policy.active, policy.retired,
+                )
+                raise NonRetryableFulfillmentError(
+                    f'Policy {policy.uuid} of LearnerCreditTopUp {top_up.uuid} is inactive or retired.'
+                )
 
             spend_limit_before = policy.spend_limit
             spend_limit_after = None
@@ -135,16 +148,25 @@ def _validation_failure(
     and fulfilled in between, the spend limits include its raise but the deposits read don't include its deposit, so
     the validation fails although a run with a fresh read would pass. The subsidy is read again to tell the two
     apart: if ``total_deposits`` grew, or the read fails, a later run may succeed.
+
+    Only that ``spend_limit`` check can fail because of a race. When it passed and another validator failed (a
+    ``FIELD_CONSTRAINTS`` violation on a legacy row, the Browse & Request conflict check), a later run fails the
+    same way, so the subsidy isn't read again.
     """
+    message = (
+        f'Raising the spend_limit of policy {top_up.subsidy_access_policy_id} by {top_up.amount_cents} for '
+        f'LearnerCreditTopUp {top_up.uuid} failed validation: {error}'
+    )
+    # full_clean() keys its errors by field; clean_spend_limit()'s are under 'spend_limit'.
+    if 'spend_limit' not in getattr(error, 'error_dict', {}):
+        logger.error('%s Not retryable: the spend_limit check passed.', message)
+        return NonRetryableFulfillmentError(message)
+
     try:
         total_deposits_now = _read_fresh_subsidy_record(top_up)
     except RetryableFulfillmentError:
         total_deposits_now = None
 
-    message = (
-        f'Raising the spend_limit of policy {top_up.subsidy_access_policy_id} by {top_up.amount_cents} for '
-        f'LearnerCreditTopUp {top_up.uuid} failed validation: {error}'
-    )
     if total_deposits_now is None or total_deposits_now > total_deposits_read:
         logger.warning(
             '%s Retryable: the subsidy total_deposits read before the lock was %s, and is now %s.',

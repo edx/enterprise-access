@@ -267,8 +267,10 @@ will, after the deposit step (chunk 8). It follows the spec's Fulfillment rule 3
 | Fulfilled | `True` | `fulfilled`, `fulfilled_at` set. `spend_limit` raised by `amount_cents`, and `spend_limit_before` / `spend_limit_after` recorded. A budget with no spend limit is left without one, and both fields stay `NULL`. |
 | Not `deposited` (already fulfilled, not deposited yet, errored, ...) | `False` | Unchanged. The subsidy isn't read. |
 | The subsidy read fails: any HTTP error, a connection error or a timeout | `RetryableFulfillmentError` | Unchanged (`deposited`). |
+| The budget is inactive (soft-deleted) or retired, checked under the lock | `NonRetryableFulfillmentError` | Unchanged (`deposited`). Nobody can spend from it, so the top-up isn't marked `fulfilled`. Reactivate the budget, or refund, then re-run. |
 | The raised `spend_limit` fails the policy's validation, and the subsidy's `total_deposits` is unchanged when read again | `NonRetryableFulfillmentError` | Unchanged (`deposited`). A retry would fail the same way. |
 | The raised `spend_limit` fails the policy's validation, but `total_deposits` has grown when read again (another top-up of the subsidy was deposited and fulfilled during this run), or that read fails | `RetryableFulfillmentError` | Unchanged (`deposited`). A later run reads the new deposits and may succeed. |
+| Another of the policy's validators fails (a `FIELD_CONSTRAINTS` violation on a legacy row, the Browse & Request conflict check) | `NonRetryableFulfillmentError` | Unchanged (`deposited`). The subsidy isn't read again: a race can't cause this. |
 
 Both errors subclass `LearnerCreditTopUpFulfillmentError` and chain the original exception as `__cause__`. Moving a
 failed top-up to `errored_fulfillment`, and recording whether the error is retryable, is the caller's job (chunk 10).
@@ -286,8 +288,10 @@ How it works:
    every policy of that subsidy.
 3. **One `transaction.atomic()` block, no network calls.** It locks the policy row, **then** the top-up row
    (`select_for_update()`, always in this order, TR-5), and checks the state again under the lock. A run overtaken by
-   another run during its read returns `False` here. It then raises and saves `spend_limit`, and calls
-   `transition_to(FULFILLED, spend_limit_before=..., spend_limit_after=...)`. `policy.save()` runs `full_clean()`, and
+   another run during its read returns `False` here. It refuses a budget that isn't `is_redemption_enabled` (inactive
+   or retired): `clean_spend_limit()` doesn't validate an inactive budget, so without this check the raise would save
+   and the top-up would be `fulfilled` on a budget nobody can spend from. It then raises and saves `spend_limit`, and
+   calls `transition_to(FULFILLED, spend_limit_before=..., spend_limit_after=...)`. `policy.save()` runs `full_clean()`, and
    so `clean_spend_limit()`, which reads the record cached in step 2. The policy's history record has the change reason
    `Learner credit top-up <uuid>`.
 4. **On a validation failure, read the subsidy again, after the block.** `clean_spend_limit()` compares the spend
@@ -295,7 +299,8 @@ How it works:
    of the same subsidy was deposited and fulfilled in between, the spend limits include its raise but the deposits
    read don't include its deposit, so validation fails although a run with a fresh read would pass. The block has
    rolled back by then, so the second read holds no lock. If `total_deposits` grew, or the read fails, the error is
-   retryable; otherwise it isn't.
+   retryable; otherwise it isn't. Only a `spend_limit` error is checked this way: `full_clean()` keys its errors by
+   field, and any other validator's failure is not retryable straight away.
 
 Call the step outside any transaction. Inside one, its block is a savepoint, and InnoDB keeps the row locks after a
 savepoint rolls back until the outer transaction ends, so the read in step 4 would run under them.

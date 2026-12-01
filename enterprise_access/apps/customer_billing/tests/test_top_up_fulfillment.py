@@ -13,6 +13,7 @@ from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from freezegun import freeze_time
 
+from enterprise_access.apps.content_assignments.models import AssignmentConfiguration
 from enterprise_access.apps.customer_billing.constants import LearnerCreditTopUpState
 from enterprise_access.apps.customer_billing.models import LearnerCreditTopUp
 from enterprise_access.apps.customer_billing.tests.factories import LearnerCreditTopUpFactory
@@ -23,6 +24,7 @@ from enterprise_access.apps.customer_billing.top_up_fulfillment import (
 )
 from enterprise_access.apps.subsidy_access_policy.models import REQUEST_CACHE_NAMESPACE, SubsidyAccessPolicy
 from enterprise_access.apps.subsidy_access_policy.tests.factories import (
+    AssignedLearnerCreditAccessPolicyFactory,
     PerLearnerSpendCapLearnerCreditAccessPolicyFactory
 )
 from enterprise_access.cache_utils import request_cache
@@ -119,6 +121,25 @@ class TestFulfillSpendLimitStep(SpendLimitStepTestMixin, TestCase):
         # Latest by insertion, not by history_date: setUp created the policy at the real time, outside freeze_time.
         latest_policy_history = self.policy.history.order_by('-history_id').first()
         self.assertEqual(latest_policy_history.history_change_reason, f'Learner credit top-up {top_up.uuid}')
+
+    @ddt.data(PerLearnerSpendCapLearnerCreditAccessPolicyFactory, AssignedLearnerCreditAccessPolicyFactory)
+    def test_raises_spend_limit_of_each_budget_type(self, policy_factory):
+        """
+        Both learner credit budget types are raised. The assigned type's save() keeps its assignment configuration.
+        """
+        self.policy = policy_factory(spend_limit=self.SPEND_LIMIT)
+        assignment_configuration_id = self.policy.assignment_configuration_id
+        assignment_configuration_count = AssignmentConfiguration.objects.count()
+        top_up = self.create_top_up()
+
+        self.assertTrue(fulfill_spend_limit_step(top_up))
+
+        self.assertEqual(self.stored_spend_limit(), self.SPEND_LIMIT + self.AMOUNT)
+        self.assertEqual(top_up.state, LearnerCreditTopUpState.FULFILLED)
+        stored_policy = SubsidyAccessPolicy.objects.get(uuid=self.policy.uuid)
+        self.assertIsInstance(stored_policy, type(self.policy))
+        self.assertEqual(stored_policy.assignment_configuration_id, assignment_configuration_id)
+        self.assertEqual(AssignmentConfiguration.objects.count(), assignment_configuration_count)
 
     def test_raise_and_state_change_share_one_transaction(self):
         """
@@ -270,6 +291,57 @@ class TestFulfillSpendLimitStep(SpendLimitStepTestMixin, TestCase):
             (self.SPEND_LIMIT + other_amount, self.SPEND_LIMIT + other_amount + self.AMOUNT),
         )
         self.assertEqual(self.stored_spend_limit(), self.SPEND_LIMIT + other_amount + self.AMOUNT)
+
+    def test_other_validation_failure_is_not_retryable(self):
+        """
+        A validator other than the spend_limit check fails (here a FIELD_CONSTRAINTS violation on a legacy row). A
+        race can't cause that, so the subsidy isn't read again, and the error isn't retryable even though
+        total_deposits has grown since the first read.
+        """
+        top_up = self.create_top_up()
+        SubsidyAccessPolicy.objects.filter(uuid=self.policy.uuid).update(per_learner_enrollment_limit=5)
+        record = self.mock_subsidy_client.retrieve_subsidy.return_value
+        grown_record = {**record, 'total_deposits': record['total_deposits'] + 1}
+        self.mock_subsidy_client.retrieve_subsidy.side_effect = [record, grown_record]
+        top_up_history_count = top_up.history.count()
+
+        with self.assertRaises(NonRetryableFulfillmentError) as context:
+            fulfill_spend_limit_step(top_up)
+
+        self.assertIn('per_learner_enrollment_limit', context.exception.__cause__.message_dict)
+        self.assertEqual(self.mock_subsidy_client.retrieve_subsidy.call_count, 1)
+        self.assert_nothing_changed(top_up, history_count=top_up_history_count)
+
+    @ddt.data(
+        # Soft-deleted: clean_spend_limit() doesn't validate an inactive budget, so the raise would save.
+        {'policy_factory': PerLearnerSpendCapLearnerCreditAccessPolicyFactory, 'active': False, 'retired': False},
+        {'policy_factory': PerLearnerSpendCapLearnerCreditAccessPolicyFactory, 'active': True, 'retired': True},
+        {'policy_factory': AssignedLearnerCreditAccessPolicyFactory, 'active': False, 'retired': False},
+        {'policy_factory': AssignedLearnerCreditAccessPolicyFactory, 'active': True, 'retired': True},
+    )
+    @ddt.unpack
+    def test_inactive_or_retired_budget_is_not_raised(self, policy_factory, active, retired):
+        """
+        Nobody can spend from an inactive or retired budget, so the step changes nothing and raises a non-retryable
+        error, which pages on-call. Once the budget is reactivated, a re-run fulfills the top-up.
+        """
+        self.policy = policy_factory(spend_limit=self.SPEND_LIMIT)
+        top_up = self.create_top_up()
+        # update(), not save(): deactivating a budget through save() runs validators this test doesn't need.
+        SubsidyAccessPolicy.objects.filter(uuid=self.policy.uuid).update(active=active, retired=retired)
+        top_up_history_count = top_up.history.count()
+        policy_history_count = self.policy.history.count()
+
+        with self.assertRaises(NonRetryableFulfillmentError):
+            fulfill_spend_limit_step(top_up)
+
+        self.assert_nothing_changed(top_up, history_count=top_up_history_count)
+        self.assertEqual(self.policy.history.count(), policy_history_count)
+
+        SubsidyAccessPolicy.objects.filter(uuid=self.policy.uuid).update(active=True, retired=False)
+
+        self.assertTrue(fulfill_spend_limit_step(top_up))
+        self.assertEqual(self.stored_spend_limit(), self.SPEND_LIMIT + self.AMOUNT)
 
     def test_budget_without_spend_limit(self):
         """
