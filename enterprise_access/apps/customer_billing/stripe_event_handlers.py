@@ -45,7 +45,7 @@ from enterprise_access.apps.customer_billing.tasks import (
     send_trial_ending_reminder_email_task,
     send_trial_reinstatement_email_task
 )
-from enterprise_access.apps.customer_billing.utils import datetime_from_timestamp
+from enterprise_access.apps.customer_billing.utils import datetime_from_timestamp, get_subscription_period
 from enterprise_access.apps.track.segment import track_event
 from enterprise_access.toggles import ssp_paid_renewal_enabled
 
@@ -56,6 +56,8 @@ INVOICE_EVENT_TYPES = ('invoice.paid', 'invoice.created', 'invoice.payment_faile
 
 # How long a paid plan stays active past its end date while its annual renewal invoice is unpaid.
 ANNUAL_RENEWAL_GRACE_PERIOD = timedelta(days=7)
+# Stripe cancellation reasons for a subscription whose current period was not paid for.
+UNPAID_CANCELLATION_REASONS = ('payment_disputed', 'payment_failed')
 
 
 class CheckoutIntentLookupError(Exception):
@@ -266,7 +268,8 @@ def cancel_all_future_plans(checkout_intent, include_processed=True):
 
     By default this includes processed renewals, whose renewed plan is the one currently in effect, which is
     what a canceled subscription needs. Pass ``include_processed=False`` to only deactivate plans that have not
-    started yet, keeping the current paid plan active (e.g. through an annual renewal's grace period).
+    started yet, keeping the current paid plan active (e.g. through an annual renewal's grace period, or until
+    period end after an early deletion). License Manager expires kept plans on their expiration date.
     Renewals without a renewed plan yet are skipped.
     """
     renewals = checkout_intent.renewals.filter(renewed_subscription_plan_uuid__isnull=False)
@@ -289,6 +292,71 @@ def cancel_all_future_plans(checkout_intent, include_processed=True):
         logger.info('Future plan %s de-activated for Checkout Intent %s', deactivated_plan_uuid, checkout_intent.uuid)
 
     return deactivated
+
+
+def _get_deletion_time(subscription: dict) -> datetime:
+    """Return when Stripe ended the subscription, falling back to now."""
+    ended_at = subscription.get('ended_at')
+    return datetime_from_timestamp(ended_at) if ended_at else timezone.now()
+
+
+def _current_period_was_paid(subscription: dict) -> bool:
+    """
+    Return True if a processed renewal starts the subscription's current period, i.e. that period was paid.
+
+    Stripe moves the period to the next term before charging it: about an hour before a renewal invoice is
+    charged, and at trial end before the first paid invoice is charged.
+    """
+    period_start, _ = get_subscription_period(subscription)
+    if not period_start:
+        return False
+    renewals = SelfServiceSubscriptionRenewal.for_stripe_period(subscription['id'], period_start)
+    return renewals.filter(processed_at__isnull=False).exists()
+
+
+def _was_paid_up_when_deleted(checkout_intent: CheckoutIntent, previous_summary, subscription: dict) -> bool:
+    """
+    Return True if the deleted subscription was active and its current period was paid (switch on only).
+
+    False for a trial, a renewal grace period, a period not charged yet, or a deletion for a failed or
+    disputed payment. The stored grace flag also catches a failed renewal charge whose ``past_due`` update
+    has not been processed yet; Stripe has then already moved ``current_period_end`` to the unpaid next term.
+    """
+    if not ssp_paid_renewal_enabled() or checkout_intent.in_renewal_grace_period:
+        return False
+    if not previous_summary or previous_summary.subscription_status != StripeSubscriptionStatus.ACTIVE:
+        return False
+    if (subscription.get('cancellation_details') or {}).get('reason') in UNPAID_CANCELLATION_REASONS:
+        return False
+    return _current_period_was_paid(subscription)
+
+
+def _get_paid_access_end_after_early_deletion(subscription: dict, paid_up: bool) -> datetime | None:
+    """
+    Return when paid access ends for a paid-up subscription Stripe deleted before its period end, or None.
+
+    Compares with Stripe's ``ended_at``, not now, so a late or replayed webhook gives the same answer.
+    """
+    if not paid_up:
+        return None
+    _, current_period_end = get_subscription_period(subscription)
+    if current_period_end and current_period_end > _get_deletion_time(subscription):
+        return current_period_end
+    return None
+
+
+def _get_cancel_date_after_deletion(
+    subscription: dict, paid_up: bool, access_ends_at: datetime | None,
+) -> datetime | None:
+    """
+    Return the cancel date to keep on the renewals after a deletion, or None to clear it.
+
+    The admin portal card shows Pending Cancellation until this date and Canceled after it. Kept only with the
+    switch on for a paid-up subscription: ``access_ends_at`` after an early deletion, else the deletion time.
+    """
+    if not paid_up:
+        return None
+    return access_ends_at or _get_deletion_time(subscription)
 
 
 def _update_renewal_cancellation_state(
@@ -722,7 +790,7 @@ def _process_annual_renewal(
         _log_renewal(logging.INFO, 'already_processed', checkout_intent, stripe_invoice_id, f'renewal_id={renewal.id}')
         return
     if _subscription_is_canceled(checkout_intent, invoice):
-        # customer.subscription.deleted already ended the subscription and deactivated its plans. Don't renew
+        # customer.subscription.deleted already ended the subscription. Don't renew
         # it, and don't fail the webhook: retries can't change this. The customer may have paid, so CS has to
         # refund or reinstate by hand.
         _log_renewal(
@@ -1134,12 +1202,8 @@ class StripeEventHandler:
         invoice_period_start_dt = datetime_from_timestamp(invoice_period_start)
 
         # Find the renewal that matches this invoice's subscription and effective date
-        renewal = SelfServiceSubscriptionRenewal.objects.filter(
-            stripe_subscription_id=stripe_subscription_id,
-            # Safe comparison because both sides use a UTC date conversion.
-            # - `effective_date__date` uses UTC because of the django settings USE_TZ=True & TIME_ZONE="UTC".
-            # - `invoice_period_start_dt.date()` uses UTC because datetime_from_timestamp returns UTC.
-            effective_date__date=invoice_period_start_dt.date(),
+        renewal = SelfServiceSubscriptionRenewal.for_stripe_period(
+            stripe_subscription_id, invoice_period_start_dt,
         ).first()
 
         if not renewal:
@@ -1366,6 +1430,16 @@ class StripeEventHandler:
             "Subscription %s status was deleted via event %s", subscription['id'], event.id,
         )
 
+        previous_summary = checkout_intent.previous_summary(event, stripe_object_type='subscription')
+        paid_up = _was_paid_up_when_deleted(checkout_intent, previous_summary, subscription)
+        access_ends_at = _get_paid_access_end_after_early_deletion(subscription, paid_up)
+        if access_ends_at:
+            logger.info(
+                "Subscription %s was deleted before its current period end (CheckoutIntent %s). "
+                "The current paid plan stays active until %s; after that, enrollments move to Audit.",
+                subscription['id'], checkout_intent.uuid, access_ends_at,
+            )
+
         cancellation_details = subscription.get('cancellation_details')
         # Track cancellation event if cancellation details are present
         if cancellation_details:
@@ -1373,7 +1447,13 @@ class StripeEventHandler:
 
         enterprise_uuid = checkout_intent.enterprise_uuid
         if enterprise_uuid:
-            cancel_all_future_plans(checkout_intent)
+            # paid_up already implies the switch is on; the grace flag can outlive the switch, so check it here.
+            if paid_up or (ssp_paid_renewal_enabled() and checkout_intent.in_renewal_grace_period):
+                # Keep the current paid plan until its expiration date (the grace end in a grace period);
+                # deactivate only plans not started yet. Anything else, e.g. a failed mid-term invoice, ends now.
+                cancel_all_future_plans(checkout_intent, include_processed=False)
+            else:
+                cancel_all_future_plans(checkout_intent)
         else:
             logger.error(
                 (
@@ -1383,14 +1463,18 @@ class StripeEventHandler:
                 subscription['id'],
                 checkout_intent.id,
             )
-        _update_renewal_cancellation_state(checkout_intent, is_canceled=True, subscription_cancel_at=None)
+        _update_renewal_cancellation_state(
+            checkout_intent,
+            is_canceled=True,
+            subscription_cancel_at=_get_cancel_date_after_deletion(subscription, paid_up, access_ends_at),
+        )
         _set_renewal_grace_period(checkout_intent, None, False)
 
-        previous_summary = checkout_intent.previous_summary(event, stripe_object_type='subscription')
         if previous_summary:
             if previous_summary.subscription_status == StripeSubscriptionStatus.ACTIVE:
                 # https://docs.stripe.com/api/subscriptions/object#subscription_object-ended_at
-                ended_at = subscription.get("ended_at") or timezone.now().timestamp()
+                # After an early deletion the emails give the date access actually ends.
+                ended_at = (access_ends_at or _get_deletion_time(subscription)).timestamp()
                 logger.info(
                     "Queuing cancelation finalization email for checkout_intent uuid=%s",
                     checkout_intent.uuid,

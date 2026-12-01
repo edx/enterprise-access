@@ -166,8 +166,16 @@ We rely on Stripe's Pending Updates feature to help prevent subscriptions from b
 before a payment is *successfully* processed. When a payment fails, the Stripe subscription enters a ``past_due``
 state via ``customer.subscription.updated``. When we observe this state:
 
-* All *future* License Manager subscription plans related to the Stripe subscription are deactivated (``is_active=False``)
-* We do this regardless of whether the corresponding renewal has been processed
+* *Future* License Manager subscription plans related to the Stripe subscription are deactivated
+  (``is_active=False``) via ``cancel_all_future_plans()``. Which plans count as future depends on the
+  ``enterprise_access.ssp_paid_renewal`` WaffleSwitch:
+
+  * **Switch off** (original MVP rule): the renewed plan of *every* renewal, processed or not. A processed
+    renewal's renewed plan is the *current* paid plan, so access ends at once.
+  * **Switch on** (``include_processed=False``): only the renewed plans of renewals that have **not been
+    processed** (e.g. the first paid plan while the customer is still in trial). Plans of processed renewals
+    are current or past plans; they stay active and end on their ``expiration_date``, when License Manager's
+    daily ``expire_subscriptions`` job moves enrollments to Audit.
 
 *Braze Emails:* ``BRAZE_BILLING_ERROR_CAMPAIGN`` - Notifies admins of payment failure with link to update payment method.
 
@@ -210,9 +218,54 @@ Stripe sends ``customer.subscription.deleted``.
 
 On subscription deletion:
 
-* All future License Manager subscription plans are deactivated via ``cancel_all_future_plans()``
+* License Manager subscription plans are deactivated via ``cancel_all_future_plans()``. With the
+  ``ssp_paid_renewal`` switch on, the current paid plan is kept (``include_processed=False``) only if the
+  subscription was paid up or in a renewal grace period. Paid up means ``active``, not in a renewal grace period,
+  not deleted for a ``payment_disputed`` or ``payment_failed`` reason, and with a processed renewal for the same
+  Stripe subscription whose ``effective_date`` is on the UTC date of the item's ``current_period_start`` (the same
+  match ``invoice.created`` uses, see ADR 0035). That last check matters because
+  Stripe moves the period to the next term before charging it (about an hour before a renewal charge, and at
+  trial end), so ``active`` alone can mean an unpaid period. Otherwise, e.g. a ``past_due`` subscription after a
+  failed mid-term invoice, every renewed plan is deactivated, as with the switch off. The same safe default applies
+  when EA has no earlier subscription event for it (unknown last status) or the payload has no subscription items
+  (unknown current period). Without ``ended_at``, the deletion time is when the webhook is processed.
 * ``SelfServiceSubscriptionRenewal`` records are updated: ``is_canceled=True``, ``subscription_cancel_at=None``
+  (switch off). With the ``ssp_paid_renewal`` switch on, a subscription that was paid up (as defined above) keeps a
+  cancel date instead: Stripe's ``ended_at`` for a deletion at the period end, or the period end for an early deletion (below).
+  The admin portal card reads it as ``canceled_date`` and shows the expired paid plan as *Canceled*; clearing it
+  would show *Ended*, as if the plan had never been cancelled.
 * Cancellation reason/feedback is tracked to Segment analytics
+
+**Early deletion** (ENT-11534; switch on only). Stripe can delete a subscription before its
+``current_period_end``, e.g. an immediate cancel in the Stripe Dashboard. When the subscription was paid up (as
+defined above) before the deletion:
+
+* The current paid plan is **not** deactivated: its renewal was processed, so ``cancel_all_future_plans()``
+  leaves it alone. Learners keep access until the plan's ``expiration_date``, then License Manager moves
+  enrollments to Audit.
+* ``subscription_cancel_at`` is set to ``current_period_end`` instead of ``None``, so the admin portal (which reads
+  it as ``canceled_date`` from ``get-stripe-subscription-plan-info``) shows the plan as *Pending Cancellation*
+  until then, not as Active.
+* The finalization and "subscription ended" emails give ``current_period_end`` as the end date, not the moment of
+  deletion.
+
+The cancel date and email date above do not apply to a trial, or to a ``past_due`` subscription whose renewal grace
+period lapsed: by then Stripe has moved ``current_period_end`` to the unpaid next term, so ``subscription_cancel_at``
+is cleared as before. In the lapsed-grace case year 1 is still not deactivated; its ``expiration_date`` is already
+the grace end (see ``docs/references/ssp_annual_renewals.md``), and License Manager expires it then.
+
+*Gotcha:* "keeps access until period end" relies on the License Manager plan's ``expiration_date`` matching Stripe's
+``current_period_end``. EA does not write it on cancellation; it matches because of how the plans are created:
+
+* First paid plan: provisioning starts it at the trial plan's expiration (Stripe's ``trial_end``, from the trial
+  invoice's line period) and ends it at the ``expiration_date`` Salesforce sends, or one year later when none is sent.
+  Stripe's first paid period is the year after ``trial_end``.
+* Later paid plans: ``_process_annual_renewal()`` sets ``renewed_expiration_date`` to the renewal invoice line's
+  ``period.end``, i.e. Stripe's ``current_period_end``.
+* A mid-term seat change is invoiced with ``proration_behavior='always_invoice'``, which does not move the billing
+  cycle anchor, so ``current_period_end`` stays the same; EA does not change the plan's dates for it either.
+
+If they ever differ, access ends on the plan's ``expiration_date``, while the portal and emails show Stripe's date.
 
 *Braze Emails:*
 
@@ -235,6 +288,40 @@ created or activated here. Admins get the payment receipt plus
 
 *Gotcha:* the first paid invoice at the end of the trial also has ``billing_reason == 'subscription_cycle'``; the
 "earlier paid invoice" check is what keeps it on the trial→paid path.
+
+**Renewal Reminders (paid-to-paid)**
+
+Admins get a reminder 40 days and 72 hours before a paid subscription renews, so they can cancel before they are
+charged. The once-daily ``send_renewal_reminder_emails`` management command sends them. There is no Stripe event for
+this: ``invoice.upcoming`` fires at a single lead time set in the Stripe dashboard, so it can't serve two reminders.
+
+* For each lead time in ``RENEWAL_REMINDER_LEAD_TIMES``, the command picks the subscriptions whose term ends between
+  ``lead time`` and one day later, measured from the start of the hour the run began in, not the exact start time
+  (architecture pattern 29). Back-to-back daily windows then give each renewal exactly one of each reminder, at most
+  that start delay late, as long as every run starts within its scheduled hour. So the "72-hour" reminder goes out
+  between 72 and 96 hours before the renewal, and the "40-day" one between 40 and 41 days before.
+* A missed run is not made up, and a second run on the same day sends again, so turn Braze re-eligibility on for both
+  campaigns, with a window of a few days. With it off, an admin only ever gets each reminder for the first renewal.
+  *Known limitation:* the window is per admin, not per subscription. When a company has two plans (e.g. two Essentials
+  academies) renewing within it, each admin gets only the first plan's reminder, and Braze silently drops the other.
+* Candidates come from ``StripeEventSummary``: an ``invoice.paid`` above $0 must exist for the subscription (trials
+  are left to the trial ending reminder), and its latest subscription event must show it ``active``, with no
+  ``cancel_at`` and the period end in the window.
+* ``send_renewal_reminder_email_task`` reads the subscription from Stripe again, uncached, and sends nothing if it is
+  no longer active or a cancellation is scheduled. The command passes it the period end it selected the subscription
+  by; if Stripe's differs (a summary left stale by a missed webhook), the task logs a warning and sends nothing, since
+  the email would give the wrong renewal date. The renewal amount is the ``amount_due`` of Stripe's preview of the
+  next invoice (``get_upcoming_invoice``), so coupons and pending invoice items (e.g. a CS adjustment) count. The
+  payment method is the subscription's, else the Stripe Customer's default, described as e.g. "Visa ending in 4242" or
+  "Bank account ending in 6789". Transient Stripe and Braze errors retry.
+* Campaigns: ``BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID`` and ``BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID``,
+  each shared by Teams and Essentials via ``product_type``. Trigger properties: ``renewal_date``, ``new_term_end_date``,
+  ``license_count``, ``renewal_amount``, ``payment_method``, and the ones every paid lifecycle email gets:
+  ``product_type``, ``product_type_display``, ``academy_name``, ``organization`` and ``billing_url`` (the admin
+  portal's Billing tab).
+* The Braze templates need fallback text for two values that can be missing. ``payment_method`` is left out when
+  there is no payment method, Stripe can't find it, or it is neither a card nor a US bank account. The admin's first
+  name isn't sent: Braze reads it from the user profile, and an admin without an LMS account has no name there.
 
 Braze Campaign Summary
 ----------------------
@@ -267,6 +354,10 @@ Key: ``[BEP] = BRAZE_ENTERPRISE_PROVISION``
 | Cancelled paid subscription ends     | ``[BEP]_SUBSCRIPTION_ENDED_AND_CANCELLED_CAMPAIGN``             | Paid subscription ended notice                         |
 +--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
 | Annual renewal invoice paid          | ``[BEP]_SUBSCRIPTION_RENEWAL_NOTICE_CAMPAIGN``                  | Paid subscription renewal notice                       |
++--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
+| 40 days before a paid term ends      | ``BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID``             | Paid-to-paid renewal reminder (daily command)          |
++--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
+| 72 hours before a paid term ends     | ``BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID``            | Final paid-to-paid renewal reminder (daily command)    |
 +--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
 
 Event Processing Flows

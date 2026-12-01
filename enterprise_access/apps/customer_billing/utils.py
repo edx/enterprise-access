@@ -22,6 +22,22 @@ def datetime_from_timestamp(timestamp: Union[int, float]) -> datetime:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
 
+def get_subscription_period(subscription: dict) -> tuple[datetime | None, datetime | None]:
+    """
+    Return a Stripe subscription's ``(current_period_start, current_period_end)`` as aware UTC datetimes.
+
+    Stripe reports the billing period on the subscription item, not the subscription. Either value is None
+    when the payload has no items or the item leaves it out.
+    """
+    items = (subscription.get('items') or {}).get('data') or []
+    item = items[0] if items else {}
+    start, end = item.get('current_period_start'), item.get('current_period_end')
+    return (
+        datetime_from_timestamp(start) if start else None,
+        datetime_from_timestamp(end) if end else None,
+    )
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -62,6 +78,8 @@ CAMPAIGN_SETTINGS_MAP = {
     ('paid_cancellation', 'teams'): 'BRAZE_PAID_CANCELLATION_CAMPAIGN',
     ('paid_subscription_ended', 'teams'): 'BRAZE_ENTERPRISE_PROVISION_SUBSCRIPTION_ENDED_AND_CANCELLED_CAMPAIGN',
     ('paid_subscription_renewal_notice', 'teams'): 'BRAZE_ENTERPRISE_PROVISION_SUBSCRIPTION_RENEWAL_NOTICE_CAMPAIGN',
+    ('renewal_reminder_40_day', 'teams'): 'BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID',
+    ('renewal_reminder_72_hour', 'teams'): 'BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID',
 
     # Essentials campaigns (new)
     ('signup_confirmation', 'essentials'): 'BRAZE_ESSENTIALS_SIGNUP_CONFIRMATION_CAMPAIGN',
@@ -76,6 +94,8 @@ CAMPAIGN_SETTINGS_MAP = {
     ('paid_subscription_renewal_notice', 'essentials'): (
         'BRAZE_ENTERPRISE_PROVISION_SUBSCRIPTION_RENEWAL_NOTICE_CAMPAIGN'
     ),
+    ('renewal_reminder_40_day', 'essentials'): 'BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID',
+    ('renewal_reminder_72_hour', 'essentials'): 'BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID',
 }
 
 
@@ -94,7 +114,8 @@ def get_campaign_id(email_type, ssp_product: 'SspProduct | None' = None):
         email_type (str): One of 'signup_confirmation', 'trial_ending_soon',
             'trial_cancellation', 'trial_ended_cancellation', 'payment_receipt',
             'trial_end_subscription_started', 'billing_error',
-            'paid_cancellation', 'paid_subscription_ended', 'paid_subscription_renewal_notice'.
+            'paid_cancellation', 'paid_subscription_ended', 'paid_subscription_renewal_notice',
+            'renewal_reminder_40_day', 'renewal_reminder_72_hour'.
         ssp_product (SspProduct|None): The CheckoutIntent's product.
 
     Returns:
