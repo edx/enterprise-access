@@ -83,4 +83,5 @@ class Command(BaseCommand):
                         checkout_intent_id=summary.checkout_intent_id,
                         stripe_subscription_id=summary.stripe_subscription_id,
                         email_type=email_type,
+                        expected_period_end=int(summary.subscription_period_end.timestamp()),
                     )

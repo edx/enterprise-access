@@ -255,7 +255,9 @@ this: ``invoice.upcoming`` fires at a single lead time set in the Stripe dashboa
   are left to the trial ending reminder), and its latest subscription event must show it ``active``, with no
   ``cancel_at`` and the period end in the window.
 * ``send_renewal_reminder_email_task`` reads the subscription from Stripe again, uncached, and sends nothing if it is
-  no longer active or a cancellation is scheduled. The renewal amount is the ``amount_due`` of Stripe's preview of the
+  no longer active or a cancellation is scheduled. The command passes it the period end it selected the subscription
+  by; if Stripe's differs (a summary left stale by a missed webhook), the task logs a warning and sends nothing, since
+  the email would give the wrong renewal date. The renewal amount is the ``amount_due`` of Stripe's preview of the
   next invoice (``get_upcoming_invoice``), so coupons and pending invoice items (e.g. a CS adjustment) count. The
   payment method is the subscription's, else the Stripe Customer's default, described as e.g. "Visa ending in 4242" or
   "Bank account ending in 6789". Transient Stripe and Braze errors retry.

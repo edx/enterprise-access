@@ -76,10 +76,16 @@ class SendRenewalReminderEmailsCommandTests(TestCase):
         self._add_subscription_event(period_end, subscription_id)
 
     def _assert_queued(self, mock_task, *expected):
-        """Assert the command queued exactly these (subscription id, email type) reminders, in order."""
+        """
+        Assert the command queued exactly these (subscription id, email type, renewal) reminders, in order. The task
+        is given the renewal it was selected by, to check against Stripe's.
+        """
         self.assertEqual(mock_task.delay.call_args_list, [
-            mock.call(checkout_intent_id=self.checkout_intent.id, stripe_subscription_id=sub_id, email_type=email_type)
-            for sub_id, email_type in expected
+            mock.call(
+                checkout_intent_id=self.checkout_intent.id, stripe_subscription_id=sub_id, email_type=email_type,
+                expected_period_end=_timestamp(renewal),
+            )
+            for sub_id, email_type, renewal in expected
         ])
 
     @ddt.data(
@@ -107,7 +113,7 @@ class SendRenewalReminderEmailsCommandTests(TestCase):
 
         call_command('send_renewal_reminder_emails')
 
-        expected = [(SUBSCRIPTION_ID, email_type)] if email_type else []
+        expected = [(SUBSCRIPTION_ID, email_type, NOW + time_to_renewal)] if email_type else []
         self._assert_queued(mock_task, *expected)
 
     @ddt.data(
@@ -145,12 +151,17 @@ class SendRenewalReminderEmailsCommandTests(TestCase):
 
     def test_queues_each_subscription_once_per_reminder(self, mock_task):
         """Subscriptions renewing in different windows each get only their own reminder."""
-        self._add_paid_subscription(NOW + timedelta(days=40, hours=1), subscription_id='sub_40')
-        self._add_paid_subscription(NOW + timedelta(hours=73), subscription_id='sub_72')
+        renewal_40, renewal_72 = NOW + timedelta(days=40, hours=1), NOW + timedelta(hours=73)
+        self._add_paid_subscription(renewal_40, subscription_id='sub_40')
+        self._add_paid_subscription(renewal_72, subscription_id='sub_72')
 
         call_command('send_renewal_reminder_emails')
 
-        self._assert_queued(mock_task, ('sub_40', 'renewal_reminder_40_day'), ('sub_72', 'renewal_reminder_72_hour'))
+        self._assert_queued(
+            mock_task,
+            ('sub_40', 'renewal_reminder_40_day', renewal_40),
+            ('sub_72', 'renewal_reminder_72_hour', renewal_72),
+        )
 
     # Delays and the renewal's distance past the windows' boundary are in seconds.
     @ddt.data(
@@ -180,13 +191,14 @@ class SendRenewalReminderEmailsCommandTests(TestCase):
         self, mock_task, email_type, lead_time, first_delay, second_delay, seconds_past_boundary,
     ):
         """Two daily runs starting late by different amounts send a renewal at their windows' boundary one reminder."""
-        self._add_paid_subscription(NOW + timedelta(days=1) + lead_time + timedelta(seconds=seconds_past_boundary))
+        renewal = NOW + timedelta(days=1) + lead_time + timedelta(seconds=seconds_past_boundary)
+        self._add_paid_subscription(renewal)
 
         for run_at in (NOW + timedelta(seconds=first_delay), NOW + timedelta(days=1, seconds=second_delay)):
             with freeze_time(run_at):
                 call_command('send_renewal_reminder_emails')
 
-        self._assert_queued(mock_task, (SUBSCRIPTION_ID, email_type))
+        self._assert_queued(mock_task, (SUBSCRIPTION_ID, email_type, renewal))
 
     def test_dry_run_queues_nothing(self, mock_task):
         """--dry-run only logs."""

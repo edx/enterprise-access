@@ -553,6 +553,10 @@ class TestSendPaidSubscriptionLifecycleEmailTasks(SetProductMixin, TestCase):
             task(self.checkout_intent.id, *args)
 
 
+# When the reminder test subscription's current term ends (2027-01-01), as the command passes it to the task.
+RENEWS_AT = 1798761600
+
+
 @ddt.ddt
 class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
     """Tests for send_renewal_reminder_email_task."""
@@ -596,7 +600,7 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
             'customer': 'cus_test', 'default_payment_method': 'pm_subscription',
             'items': {'data': [{
                 'quantity': 10,
-                'current_period_end': 1798761600,  # 2027-01-01
+                'current_period_end': RENEWS_AT,
                 'price': {'unit_amount': 120000, 'currency': 'usd'},
             }]},
             **overrides,
@@ -635,7 +639,7 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
         """Each reminder uses its own campaign, shared by Teams and Essentials, with the renewal details."""
         self._set_product(academy_uuid)
 
-        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', email_type)
+        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', email_type, RENEWS_AT)
 
         self.send_message.assert_called_once()
         self.assertEqual(self.send_message.call_args[0][0], getattr(settings, campaign_setting))
@@ -672,7 +676,7 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
             items={'data': [{'quantity': 10, 'current_period_end': period_end}]},
         )
 
-        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'renewal_reminder_40_day')
+        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'renewal_reminder_40_day', period_end)
 
         props = self.send_message.call_args[1]['trigger_properties']
         self.assertEqual(props['renewal_date'], renewal_date)
@@ -714,7 +718,7 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
             self.mock_payment_method.return_value = stripe.PaymentMethod.construct_from(payment_method, stripe.api_key)
         self.mock_payment_method.side_effect = lookup_error
 
-        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'renewal_reminder_40_day')
+        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'renewal_reminder_40_day', RENEWS_AT)
 
         self.assertEqual(self.mock_get_customer.called, subscription_payment_method is None)
         payment_method_id = subscription_payment_method or customer_payment_method
@@ -730,18 +734,25 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
         # It has already ended.
         {'overrides': {'status': 'canceled'}},
         # A cancellation is scheduled for a date.
-        {'overrides': {'cancel_at': 1798761600}},
+        {'overrides': {'cancel_at': RENEWS_AT}},
         # A cancellation is scheduled for the end of the term.
         {'overrides': {'cancel_at_period_end': True}},
         # It has no item, so no renewal date.
         {'overrides': {'items': {'data': []}}},
+        # Its term ends a day earlier than the command selected it by: the summary was stale.
+        {'overrides': {'items': {'data': [{'quantity': 10, 'current_period_end': RENEWS_AT - 24 * 3600}]}}},
+        # It already renewed, so its term ends a year later.
+        {'overrides': {'items': {'data': [{'quantity': 10, 'current_period_end': RENEWS_AT + 365 * 24 * 3600}]}}},
     )
     @ddt.unpack
     def test_not_sent_when_subscription_will_not_renew(self, overrides):
-        """Stripe is checked again before sending, so a subscription that won't renew gets no reminder."""
+        """
+        Stripe is checked again before sending, so a subscription that won't renew on the date the command selected it
+        by gets no reminder.
+        """
         self.mock_get_subscription.return_value = self._subscription(**overrides)
 
-        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'renewal_reminder_72_hour')
+        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'renewal_reminder_72_hour', RENEWS_AT)
 
         self.send_message.assert_not_called()
         self.mock_create_preview.assert_not_called()
@@ -756,7 +767,9 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
         )
 
         for subscription_id in amounts_due:
-            send_renewal_reminder_email_task(self.checkout_intent.id, subscription_id, 'renewal_reminder_40_day')
+            send_renewal_reminder_email_task(
+                self.checkout_intent.id, subscription_id, 'renewal_reminder_40_day', RENEWS_AT,
+            )
 
         self.assertEqual(
             [call.kwargs['trigger_properties']['renewal_amount'] for call in self.send_message.call_args_list],
@@ -765,10 +778,10 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
 
     def test_cancellation_between_runs_stops_the_next_reminder(self):
         """Each run reads the subscription from Stripe uncached, so a cancellation stops the following reminder."""
-        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'renewal_reminder_40_day')
+        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'renewal_reminder_40_day', RENEWS_AT)
         self.mock_get_subscription.return_value = self._subscription(cancel_at_period_end=True)
 
-        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'renewal_reminder_72_hour')
+        send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'renewal_reminder_72_hour', RENEWS_AT)
 
         self.send_message.assert_called_once()
 
@@ -798,7 +811,7 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
         with mock.patch.object(send_renewal_reminder_email_task, 'retry', side_effect=Retry('retry')) as mock_retry:
             with self.assertRaises(raised):
                 send_renewal_reminder_email_task.apply(
-                    args=(self.checkout_intent.id, 'sub_test', 'renewal_reminder_40_day'), throw=True,
+                    args=(self.checkout_intent.id, 'sub_test', 'renewal_reminder_40_day', RENEWS_AT), throw=True,
                 ).get()
 
         self.assertEqual(mock_retry.called, raised is Retry)

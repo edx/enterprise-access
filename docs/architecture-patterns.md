@@ -276,6 +276,9 @@ consecutive runs start exactly one interval apart, and pods start late by a diff
 time. A later start leaves a gap between two runs' windows (nothing sent); an earlier one, an overlap (sent twice).
 Round `now` down to the scheduled unit, e.g. `timezone.now().replace(minute=0, second=0, microsecond=0)` for a job
 scheduled on the hour, and test two consecutive runs with different start delays (see `send_renewal_reminder_emails`).
+When the job selects from a local copy such as `StripeEventSummary` and queues a task, pass the task the value the
+record was selected by (e.g. the period end), and have the task skip when the source of truth no longer matches: the
+copy can be stale, and the task runs later.
 
 ### 30. `stripe_api` getters are cached: call Stripe directly when a decision depends on current state
 

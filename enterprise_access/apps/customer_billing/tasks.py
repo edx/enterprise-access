@@ -591,17 +591,21 @@ def _get_renewal_payment_method_display(subscription):
 # autoretry_for replaces the base class's list, so its errors are listed again. Transient Stripe errors are retried
 # too: the command never makes up a missed day, so a failed reminder would never be sent.
 @shared_task(base=LoggedTaskWithRetry, autoretry_for=(*LoggedTaskWithRetry.autoretry_for, *TRANSIENT_STRIPE_ERRORS))
-def send_renewal_reminder_email_task(checkout_intent_id: int, stripe_subscription_id: str, email_type: str):
+def send_renewal_reminder_email_task(
+    checkout_intent_id: int, stripe_subscription_id: str, email_type: str, expected_period_end: int,
+):
     """
     Send a paid-to-paid renewal reminder email to the enterprise admins before a paid subscription renews.
 
     Queued by the ``send_renewal_reminder_emails`` command. The subscription is read again from Stripe, so
-    nothing is sent if it was canceled, or stopped being active, after the command selected it.
+    nothing is sent if it was canceled, or stopped being active, after the command selected it, or if its term
+    no longer ends on the date the command selected it by.
 
     Args:
         checkout_intent_id (int): ID of the CheckoutIntent record
         stripe_subscription_id (str): ID of the paid Stripe subscription that is about to renew
         email_type (str): The reminder to send, a key of ``RENEWAL_REMINDER_LEAD_TIMES``.
+        expected_period_end (int): Unix timestamp of the term end the command selected the subscription by.
     """
     # Not get_stripe_subscription: its 60-second cache could hide a cancellation made just before this ran.
     subscription = stripe.Subscription.retrieve(stripe_subscription_id).to_dict()
@@ -624,6 +628,14 @@ def send_renewal_reminder_email_task(checkout_intent_id: int, stripe_subscriptio
         )
         return
     renewal_date = datetime_from_timestamp(first_item['current_period_end'])
+    # The command selected by the period end on the subscription's latest StripeEventSummary, which a missed webhook
+    # leaves stale. If Stripe's differs, the reminder's lead time doesn't hold and its renewal date would be wrong.
+    if first_item['current_period_end'] != expected_period_end:
+        logger.warning(
+            'Renewal reminder email %s not sent: Stripe subscription %s renews on %s, not on %s as selected',
+            email_type, stripe_subscription_id, renewal_date, datetime_from_timestamp(expected_period_end),
+        )
+        return
     # What Stripe will charge at renewal: licenses x price, less any coupon, plus pending invoice items.
     upcoming_invoice = get_upcoming_invoice(subscription['customer'], stripe_subscription_id)
     _send_paid_lifecycle_campaign(
