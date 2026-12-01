@@ -58,6 +58,14 @@ INVOICE_EVENT_TYPES = ('invoice.paid', 'invoice.created', 'invoice.payment_faile
 ANNUAL_RENEWAL_GRACE_PERIOD = timedelta(days=7)
 # Stripe cancellation reasons for a subscription whose current period was not paid for.
 UNPAID_CANCELLATION_REASONS = ('payment_disputed', 'payment_failed')
+# Statuses of a subscription that still exists, whose updated events carry its current cancel_at.
+SUBSCRIPTION_EXISTS_STATUSES = (
+    StripeSubscriptionStatus.ACTIVE,
+    StripeSubscriptionStatus.TRIALING,
+    StripeSubscriptionStatus.PAST_DUE,
+    StripeSubscriptionStatus.UNPAID,
+    StripeSubscriptionStatus.PAUSED,
+)
 
 
 class CheckoutIntentLookupError(Exception):
@@ -1367,8 +1375,10 @@ class StripeEventHandler:
         current_cancel_at = subscription.get('cancel_at')
         current_cancel_at_datetime = datetime_from_timestamp(current_cancel_at) if current_cancel_at else None
 
-        if current_status in [StripeSubscriptionStatus.ACTIVE, StripeSubscriptionStatus.TRIALING]:
-            # Proactively mark as not canceled whenever the subscription is active/trialing.
+        if current_status in SUBSCRIPTION_EXISTS_STATUSES:
+            # Proactively mark as not canceled whenever the subscription still exists (not deleted).
+            # past_due/unpaid/paused are included: this event is the newest one for the subscription, so an
+            # older reinstatement delivered after it is ignored, and this event must carry its cancel_at itself.
             # This guards against edge cases where cancellation state is not cleared on creation
             # and ensures correctness when a previously-canceled subscription is re-activated.
             # Also keeps subscription_cancel_at in sync: set it when cancel_at is present,
@@ -1387,8 +1397,12 @@ class StripeEventHandler:
                 subscription_cancel_at=current_cancel_at_datetime,
             )
 
+        # Compare with the last event whose handling succeeded, not just the last one received: a failed event's
+        # summary is saved before its handler runs, and its retry is skipped once this newer event is received
+        # (see _is_superseded_subscription_event), so this event must do the work the failed one didn't.
         previous_summary = checkout_intent.previous_summary(
             event, stripe_object_type='subscription', stripe_subscription_id=subscription['id'],
+            stripe_event_data__handled_at__isnull=False,
         )
         if not previous_summary:
             logger.warning(
@@ -1471,8 +1485,10 @@ class StripeEventHandler:
             "Subscription %s status was deleted via event %s", subscription['id'], event.id,
         )
 
+        # The last successfully handled event, as in subscription_updated.
         previous_summary = checkout_intent.previous_summary(
             event, stripe_object_type='subscription', stripe_subscription_id=subscription['id'],
+            stripe_event_data__handled_at__isnull=False,
         )
         paid_up = _was_paid_up_when_deleted(checkout_intent, previous_summary, subscription)
         access_ends_at = _get_paid_access_end_after_early_deletion(subscription, paid_up)

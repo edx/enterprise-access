@@ -305,6 +305,13 @@ with the summary before the *older* event, so a late "cancellation scheduled" wo
 reinstatement. Reads that pick the newest summary by `stripe_event_created_at` are already order-safe.
 `event.created` has one-second resolution, so two events in the same second aren't ordered.
 
+Since a late event is dropped, the newest event must carry the full state itself. Copy the state from every event
+that has it, not only from the statuses where it usually changes (e.g. sync `cancel_at` for `past_due` too, or a
+reinstatement delivered after a `past_due` update is lost). And compare with the last event whose handler
+*succeeded* (`previous_summary(..., stripe_event_data__handled_at__isnull=False)`): there's no transaction around a
+webhook, so a failed event's summary is saved, and once its retry is dropped as superseded, the next event has to
+do the work it didn't.
+
 Scope every read and write to the event's Stripe subscription, not the whole checkout intent: a checkout intent can
 have several subscriptions (e.g. a new one after an earlier one ended). Filter renewals with
 `stripe_subscription_id=...`, and pass `stripe_subscription_id=` to `previous_summary()`.
