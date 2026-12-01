@@ -8,6 +8,7 @@ from datetime import datetime
 import stripe
 from braze.exceptions import BrazeClientError
 from celery import shared_task
+from dateutil.relativedelta import relativedelta
 from django.conf import settings
 from django.db import OperationalError
 
@@ -17,7 +18,8 @@ from enterprise_access.apps.customer_billing.constants import (
     BRAZE_DATE_FORMAT_1,
     BRAZE_DATE_FORMAT_2,
     BRAZE_TIMESTAMP_FORMAT,
-    CheckoutSegmentEvents
+    CheckoutSegmentEvents,
+    StripeSubscriptionStatus
 )
 from enterprise_access.apps.customer_billing.models import CheckoutIntent, StripeEventSummary
 from enterprise_access.apps.customer_billing.segment_payloads import (
@@ -28,10 +30,12 @@ from enterprise_access.apps.customer_billing.segment_payloads import (
     build_order_completed_properties
 )
 from enterprise_access.apps.customer_billing.stripe_api import (
+    get_stripe_customer,
     get_stripe_payment_intent,
     get_stripe_payment_method,
     get_stripe_subscription,
-    get_stripe_trialing_subscription
+    get_stripe_trialing_subscription,
+    get_upcoming_invoice
 )
 from enterprise_access.apps.customer_billing.utils import (
     datetime_from_timestamp,
@@ -453,11 +457,13 @@ def _send_paid_lifecycle_campaign(checkout_intent_id, email_type, email_descript
     Send a paid subscription lifecycle email to the enterprise admins.
 
     The campaign is shared by Teams and Essentials, which are told apart by the ``product_type``
-    trigger property. Not itself a Celery task; must be called from one.
+    trigger property. ``billing_url`` links to the admin portal's Billing tab.
+    Not itself a Celery task; must be called from one.
     """
     checkout_intent = _get_checkout_intent_with_product(checkout_intent_id)
     enterprise_slug = checkout_intent.enterprise_slug
     ssp_product = checkout_intent.ssp_product
+    admin_portal_url = f'{settings.ENTERPRISE_ADMIN_PORTAL_URL}/{enterprise_slug}'
 
     admin_users = get_enterprise_admins(enterprise_slug, raise_if_empty=True)
     braze_client = BrazeApiClient()
@@ -478,7 +484,8 @@ def _send_paid_lifecycle_campaign(checkout_intent_id, email_type, email_descript
         organization_name=checkout_intent.enterprise_name,
         product_type=product_type,
         product_type_display=product_type.capitalize(),
-        enterprise_admin_portal_url=f'{settings.ENTERPRISE_ADMIN_PORTAL_URL}/{enterprise_slug}',
+        enterprise_admin_portal_url=admin_portal_url,
+        billing_url=f'{admin_portal_url}/admin/billing',
         **extra_properties,
     )
 
@@ -555,6 +562,98 @@ def send_paid_subscription_renewal_notice_email_task(checkout_intent_id: int, in
         'paid_subscription_renewal_notice',
         'paid subscription renewal notice email',
         **properties,
+    )
+
+
+def _get_renewal_payment_method_display(subscription):
+    """
+    Describe the payment method Stripe will charge at renewal: the subscription's own, else the Stripe customer's
+    default, e.g. "Visa ending in 4242" or "Bank account ending in 6789" (the only kinds checkout and the billing
+    page save). None if there is none, it is another kind, or Stripe can't find it: the reminder is sent without
+    it, and the Braze template shows its fallback text.
+    """
+    payment_method_id = subscription.get('default_payment_method')
+    if not payment_method_id:
+        customer = get_stripe_customer(subscription['customer']).to_dict()
+        payment_method_id = (customer.get('invoice_settings') or {}).get('default_payment_method')
+    if not payment_method_id:
+        return None
+    try:
+        payment_method = get_stripe_payment_method(payment_method_id)
+    except stripe.InvalidRequestError as exc:
+        logger.warning(
+            'Renewal reminder for Stripe subscription %s sent without its payment method %s: %s',
+            subscription.get('id'), payment_method_id, exc,
+        )
+        return None
+    if payment_method.type == 'card':
+        return f'{payment_method.card.brand.capitalize()} ending in {payment_method.card.last4}'
+    if payment_method.type == 'us_bank_account':
+        return f'Bank account ending in {payment_method.us_bank_account.last4}'
+    return None
+
+
+# autoretry_for replaces the base class's list, so its errors are listed again. Transient Stripe errors are retried
+# too: the command never makes up a missed day, so a failed reminder would never be sent.
+@shared_task(base=LoggedTaskWithRetry, autoretry_for=(*LoggedTaskWithRetry.autoretry_for, *TRANSIENT_STRIPE_ERRORS))
+def send_renewal_reminder_email_task(
+    checkout_intent_id: int, stripe_subscription_id: str, email_type: str, expected_period_end: int,
+):
+    """
+    Send a paid-to-paid renewal reminder email to the enterprise admins before a paid subscription renews.
+
+    Queued by the ``send_renewal_reminder_emails`` command. The subscription is read again from Stripe, so
+    nothing is sent if it was canceled, or stopped being active, after the command selected it, or if its term
+    no longer ends on the date the command selected it by.
+
+    Args:
+        checkout_intent_id (int): ID of the CheckoutIntent record
+        stripe_subscription_id (str): ID of the paid Stripe subscription that is about to renew
+        email_type (str): The reminder to send, a key of ``RENEWAL_REMINDER_LEAD_TIMES``.
+        expected_period_end (int): Unix timestamp of the term end the command selected the subscription by.
+    """
+    # Not get_stripe_subscription: its 60-second cache could hide a cancellation made just before this ran.
+    subscription = stripe.Subscription.retrieve(stripe_subscription_id).to_dict()
+    status = subscription.get('status')
+    cancel_at, cancel_at_period_end = subscription.get('cancel_at'), subscription.get('cancel_at_period_end')
+    if status != StripeSubscriptionStatus.ACTIVE or cancel_at or cancel_at_period_end:
+        logger.info(
+            'Renewal reminder email %s not sent: Stripe subscription %s will not renew '
+            '(status=%s, cancel_at=%s, cancel_at_period_end=%s)',
+            email_type, stripe_subscription_id, status, cancel_at, cancel_at_period_end,
+        )
+        return
+
+    items = (subscription.get('items') or {}).get('data') or []
+    first_item = items[0] if items else None
+    if not first_item or not first_item.get('current_period_end'):
+        logger.error(
+            'Renewal reminder email %s not sent: Stripe subscription %s has no current period',
+            email_type, stripe_subscription_id,
+        )
+        return
+    renewal_date = datetime_from_timestamp(first_item['current_period_end'])
+    # The command selected by the period end on the subscription's latest StripeEventSummary, which a missed webhook
+    # leaves stale. If Stripe's differs, the reminder's lead time doesn't hold and its renewal date would be wrong.
+    if first_item['current_period_end'] != expected_period_end:
+        logger.warning(
+            'Renewal reminder email %s not sent: Stripe subscription %s renews on %s, not on %s as selected',
+            email_type, stripe_subscription_id, renewal_date, datetime_from_timestamp(expected_period_end),
+        )
+        return
+    # What Stripe will charge at renewal: licenses x price, less any coupon, plus pending invoice items.
+    upcoming_invoice = get_upcoming_invoice(subscription['customer'], stripe_subscription_id)
+    _send_paid_lifecycle_campaign(
+        checkout_intent_id,
+        email_type,
+        f'{email_type.replace("_", " ")} email',
+        renewal_date=format_datetime_obj(renewal_date, output_pattern=BRAZE_DATE_FORMAT_2),
+        new_term_end_date=format_datetime_obj(
+            renewal_date + relativedelta(years=1), output_pattern=BRAZE_DATE_FORMAT_2,
+        ),
+        license_count=first_item.get('quantity'),
+        renewal_amount=format_cents_for_user_display(upcoming_invoice.amount_due),
+        payment_method=_get_renewal_payment_method_display(subscription),
     )
 
 
