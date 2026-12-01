@@ -116,10 +116,11 @@ The trial's emails and the first paid year's receipt and "trial ended, subscript
 
 - **Cancellation confirmation:** `period_end_date` (Stripe's `cancel_at`, else the period end), `license_count`.
 - **Reinstatement:** `renewal_date`, `new_term_end_date`, `license_count`, `renewal_amount` (Stripe's invoice
-  preview), `price_per_license`, `payment_method`, as the 40-day and 72-hour reminders compute them.
+  preview) and `payment_method`, as the 40-day and 72-hour reminders compute them, plus `price_per_license` (the
+  preview's term line, less its discounts).
 - **Failed payment:** `renewal_date`, `grace_end_date` (renewal date + `ANNUAL_RENEWAL_GRACE_PERIOD`, the date year 1
   is kept active to), `new_term_end_date`, `license_count`, `amount_due` and `invoice_url` (the unpaid invoice),
-  `payment_method` (the card Stripe charges). Sent once, on the status change to `past_due`; Stripe's retries during
+  `payment_method` (the card or bank account Stripe charges). Sent once, on the status change to `past_due`; Stripe's retries during
   the week don't change the status again. If the failing invoice isn't a `subscription_cycle` invoice (e.g. a
   mid-term change in a renewed term), there is no grace week, so the task queues the billing error email instead.
 - **Receipt:** `renewal_date` and `new_term_end_date` (the invoice's term line, so a renewal paid late in the grace

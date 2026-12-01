@@ -51,6 +51,21 @@ def get_subscription_first_item(subscription: dict) -> dict | None:
     return items[0] if items else None
 
 
+def get_subscription_period(subscription: dict) -> tuple[datetime | None, datetime | None]:
+    """
+    Return a Stripe subscription's ``(current_period_start, current_period_end)`` as aware UTC datetimes.
+
+    Stripe reports the billing period on the subscription item, not the subscription. Either value is None
+    when the payload has no items or the item leaves it out.
+    """
+    item = get_subscription_first_item(subscription) or {}
+    start, end = item.get('current_period_start'), item.get('current_period_end')
+    return (
+        datetime_from_timestamp(start) if start else None,
+        datetime_from_timestamp(end) if end else None,
+    )
+
+
 def is_renewed_term(subscription: dict) -> bool:
     """
     Whether a Stripe subscription (a dict, as from ``Subscription.to_dict()``) is in a renewed paid term: year 2 or
@@ -64,20 +79,6 @@ def is_renewed_term(subscription: dict) -> bool:
     period_start = (first_item or {}).get('current_period_start')
     first_paid_term_start = subscription.get('trial_end') or subscription.get('start_date')
     return bool(period_start and first_paid_term_start and period_start > first_paid_term_start)
-def get_subscription_period(subscription: dict) -> tuple[datetime | None, datetime | None]:
-    """
-    Return a Stripe subscription's ``(current_period_start, current_period_end)`` as aware UTC datetimes.
-
-    Stripe reports the billing period on the subscription item, not the subscription. Either value is None
-    when the payload has no items or the item leaves it out.
-    """
-    items = (subscription.get('items') or {}).get('data') or []
-    item = items[0] if items else {}
-    start, end = item.get('current_period_start'), item.get('current_period_end')
-    return (
-        datetime_from_timestamp(start) if start else None,
-        datetime_from_timestamp(end) if end else None,
-    )
 
 
 logger = logging.getLogger(__name__)

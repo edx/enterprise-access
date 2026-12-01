@@ -329,6 +329,14 @@ this: ``invoice.upcoming`` fires at a single lead time set in the Stripe dashboa
   there is no payment method, Stripe can't find it, or it is neither a card nor a US bank account. The admin's first
   name isn't sent: Braze reads it from the user profile, and an admin without an LMS account has no name there.
 
+**Emails in a Renewed Term**
+
+A paid subscription's trial and first paid year keep the emails above. In a renewed term (year 2 or later), with
+``ssp_paid_renewal`` on, the same Stripe events send the renewal campaigns instead, one each, shared by Teams and
+Essentials. ``is_renewed_term()`` decides from the webhook's subscription payload alone: the first paid term starts at
+``trial_end`` (``start_date`` without a trial), so a ``current_period_start`` after it is a renewed term. See
+"Emails in a renewed term" in ``docs/references/ssp_annual_renewals.md`` for each email's trigger and properties.
+
 Braze Campaign Summary
 ----------------------
 
@@ -368,10 +376,6 @@ Key: ``[BEP] = BRAZE_ENTERPRISE_PROVISION``
 | Renewed term becomes past_due        | ``BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID``              | Failed renewal payment, grace week (switch on)         |
 +--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
 | Annual renewal processed             | ``BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID``                     | Renewal receipt once next year exists (switch on)      |
-+--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
-| 40 days before a paid term ends      | ``BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID``             | Paid-to-paid renewal reminder (daily command)          |
-+--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
-| 72 hours before a paid term ends     | ``BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID``            | Final paid-to-paid renewal reminder (daily command)    |
 +--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+
 | 40 days before a paid term ends      | ``BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID``             | Paid-to-paid renewal reminder (daily command)          |
 +--------------------------------------+-----------------------------------------------------------------+--------------------------------------------------------+

@@ -4,7 +4,7 @@ Stripe event handlers
 import logging
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import wraps
 from typing import NoReturn
 from uuid import UUID
@@ -51,8 +51,8 @@ from enterprise_access.apps.customer_billing.tasks import (
 )
 from enterprise_access.apps.customer_billing.utils import (
     datetime_from_timestamp,
-    get_subscription_period,
     get_subscription_item_lines,
+    get_subscription_period,
     get_subscription_term_line,
     is_renewed_term
 )
@@ -63,6 +63,9 @@ logger = logging.getLogger(__name__)
 
 # Invoice events whose payload carries the subscription details, under ``invoice.parent``.
 INVOICE_EVENT_TYPES = ('invoice.paid', 'invoice.created', 'invoice.payment_failed')
+
+# Stripe cancellation reasons for a subscription whose current period was not paid for.
+UNPAID_CANCELLATION_REASONS = ('payment_disputed', 'payment_failed')
 
 
 class CheckoutIntentLookupError(Exception):

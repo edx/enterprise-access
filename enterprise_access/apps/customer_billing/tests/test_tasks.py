@@ -580,23 +580,6 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
         self.send_message = mock_braze_client.return_value.send_campaign_message
         self.mock_get_subscription = self.enterContext(mock.patch(f'{tasks_path}.stripe.Subscription.retrieve'))
         self.mock_get_subscription.return_value = self._subscription()
-        # The real, cached get_upcoming_invoice runs on a fake preview: a 10% coupon off the $12,000 list price, and
-        # a $50 adjustment, which Stripe lists before the subscription's line.
-        TieredCache.dangerous_clear_all_tiers()
-        self.addCleanup(TieredCache.dangerous_clear_all_tiers)
-        self.mock_create_preview = self.enterContext(mock.patch('stripe.Invoice.create_preview'))
-        self.mock_create_preview.return_value = stripe.Invoice.construct_from({
-            'amount_due': 1085000, 'lines': {'data': [
-                {'parent': {'type': 'invoice_item_details'}, 'amount': 5000, 'quantity': 1},
-                {
-                    'parent': {'type': SUBSCRIPTION_ITEM_TYPE, 'subscription_item_details': {'proration': False}},
-                    'amount': 1200000, 'quantity': 10, 'discount_amounts': [{'amount': 120000}],
-                },
-            ]},
-        }, stripe.api_key)
-        self.mock_get_customer = self.enterContext(mock.patch(f'{tasks_path}.get_stripe_customer'))
-        self.mock_payment_method = self.enterContext(mock.patch(f'{tasks_path}.get_stripe_payment_method'))
-        self.mock_payment_method.return_value = mock.Mock(type='card', card=mock.Mock(brand='visa', last4='1234'))
         # The real, cached get_upcoming_invoice runs on a fake preview: a 10% coupon off the $12,000 list price, plus
         # a $50 adjustment.
         TieredCache.dangerous_clear_all_tiers()
@@ -778,14 +761,6 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
         self.send_message.assert_not_called()
         self.mock_create_preview.assert_not_called()
         self.mock_get_customer.assert_not_called()
-
-    def test_unknown_email_type_raises(self):
-        """Only the configured reminder types can be sent."""
-        with self.assertRaisesRegex(ValueError, 'Unknown renewal reminder email type'):
-            send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', 'paid_cancellation', RENEWS_AT)
-
-        self.mock_get_subscription.assert_not_called()
-        self.send_message.assert_not_called()
 
     def test_each_subscription_of_a_customer_gets_its_own_amount(self):
         """Two subscriptions on one Stripe customer renew together; each email has its own invoice's amount."""
@@ -2330,7 +2305,7 @@ class TestSendTrialEndingReminderEmailTask(TestCase):
             ]
         ))
 
-    @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_payment_method")
+    @mock.patch("enterprise_access.apps.customer_billing.tasks.stripe.PaymentMethod.retrieve")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_trialing_subscription")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.BrazeApiClient")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.LmsApiClient")
@@ -2514,7 +2489,7 @@ class TestSendTrialEndingReminderEmailTask(TestCase):
 
         mock_braze_client.return_value.send_campaign_message.assert_not_called()
 
-    @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_payment_method")
+    @mock.patch("enterprise_access.apps.customer_billing.tasks.stripe.PaymentMethod.retrieve")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_trialing_subscription")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.BrazeApiClient")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.LmsApiClient")
@@ -2558,7 +2533,7 @@ class TestSendTrialEndingReminderEmailTask(TestCase):
         self.assertEqual(trigger_props["payment_method"], "")
         self.assertEqual(trigger_props["total_paid_amount"], "$0.00 USD")
 
-    @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_payment_method")
+    @mock.patch("enterprise_access.apps.customer_billing.tasks.stripe.PaymentMethod.retrieve")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_trialing_subscription")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.BrazeApiClient")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.LmsApiClient")
@@ -2579,7 +2554,7 @@ class TestSendTrialEndingReminderEmailTask(TestCase):
 
         mock_braze_client.return_value.send_campaign_message.assert_not_called()
 
-    @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_payment_method")
+    @mock.patch("enterprise_access.apps.customer_billing.tasks.stripe.PaymentMethod.retrieve")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_trialing_subscription")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.BrazeApiClient")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.LmsApiClient")
@@ -2599,7 +2574,7 @@ class TestSendTrialEndingReminderEmailTask(TestCase):
 
         mock_braze_client.return_value.send_campaign_message.assert_not_called()
 
-    @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_payment_method")
+    @mock.patch("enterprise_access.apps.customer_billing.tasks.stripe.PaymentMethod.retrieve")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_trialing_subscription")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.BrazeApiClient")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.LmsApiClient")
@@ -2652,7 +2627,7 @@ class TestSendTrialEndingReminderEmailTask(TestCase):
 
         self.assertIn("Braze API error", str(context.exception))
 
-    @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_payment_method")
+    @mock.patch("enterprise_access.apps.customer_billing.tasks.stripe.PaymentMethod.retrieve")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_trialing_subscription")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.BrazeApiClient")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.LmsApiClient")
@@ -2687,7 +2662,7 @@ class TestSendTrialEndingReminderEmailTask(TestCase):
             trigger_props = mock_braze_instance.send_campaign_message.call_args[1]['trigger_properties']
             self.assertEqual(trigger_props['total_paid_amount'], "$0.00 USD")
 
-    @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_payment_method")
+    @mock.patch("enterprise_access.apps.customer_billing.tasks.stripe.PaymentMethod.retrieve")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.get_stripe_trialing_subscription")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.BrazeApiClient")
     @mock.patch("enterprise_access.apps.customer_billing.tasks.LmsApiClient")

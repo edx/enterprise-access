@@ -17,8 +17,8 @@ from enterprise_access.apps.customer_billing.utils import (
     get_campaign_id,
     get_default_ssp_price_lookup_key,
     get_product_type,
-    is_renewed_term,
-    get_subscription_period
+    get_subscription_period,
+    is_renewed_term
 )
 
 # A subscription that started on 2025-12-18 with a 14-day trial, so its first paid year started on 2026-01-01.

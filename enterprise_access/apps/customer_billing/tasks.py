@@ -19,7 +19,6 @@ from enterprise_access.apps.customer_billing.constants import (
     BRAZE_DATE_FORMAT_1,
     BRAZE_DATE_FORMAT_2,
     BRAZE_TIMESTAMP_FORMAT,
-    RENEWAL_REMINDER_LEAD_TIMES,
     CheckoutSegmentEvents,
     StripeInvoiceBillingReason,
     StripeSubscriptionStatus
@@ -45,8 +44,8 @@ from enterprise_access.apps.customer_billing.utils import (
     get_campaign_id,
     get_product_type,
     get_subscription_first_item,
+    get_subscription_period,
     get_subscription_term_line
-    get_subscription_period
 )
 from enterprise_access.apps.provisioning.utils import validate_trial_subscription
 from enterprise_access.apps.track.segment import SEGMENT_DELIVERY_ERRORS, track_event_or_raise
@@ -66,16 +65,6 @@ def _format_currency_for_braze(amount_cents, suffix=''):
         suffix=suffix,
         include_currency_code=False,
     )
-
-
-def _get_card_display(payment_method_id):
-    """
-    Describe a saved payment method for an email, e.g. "Visa ending in 4242". Empty for anything but a card.
-    """
-    payment_method = get_stripe_payment_method(payment_method_id)
-    if payment_method.type != 'card':
-        return ''
-    return f'{payment_method.card.brand.capitalize()} ending in {payment_method.card.last4}'
 
 
 def _build_common_trigger_properties(ssp_product=None, organization_name=None, **extra):
@@ -467,9 +456,7 @@ def send_trial_ended_cancellation_email_task(checkout_intent_id: int):
     )
 
 
-def _send_paid_lifecycle_campaign(
-    checkout_intent_id, email_type, email_description, *, with_billing_url=False, **extra_properties,
-):
+def _send_paid_lifecycle_campaign(checkout_intent_id, email_type, email_description, **extra_properties):
     """
     Send a paid subscription lifecycle email to the enterprise admins.
 
@@ -594,11 +581,6 @@ def _format_price_per_license(invoice):
     return format_cents_for_user_display(round((line['amount'] - discount) / line['quantity']))
 
 
-def _get_renewal_card_display(subscription):
-    """
-    Describe the payment method Stripe will charge at renewal: the subscription's own, else the Stripe customer's
-    default. None if there is neither. Blank if Stripe can't find it: the line is informative only, so a failed
-    lookup mustn't stop the reminder.
 def _get_renewal_payment_method_display(subscription):
     """
     Describe the payment method Stripe will charge at renewal: the subscription's own, else the Stripe customer's
@@ -646,9 +628,6 @@ def send_renewal_reminder_email_task(
         email_type (str): The reminder to send, a key of ``RENEWAL_REMINDER_LEAD_TIMES``.
         expected_period_end (int): Unix timestamp of the term end the command selected the subscription by.
     """
-    if email_type not in RENEWAL_REMINDER_LEAD_TIMES:
-        raise ValueError(f'Unknown renewal reminder email type: {email_type}')
-
     # Not get_stripe_subscription: its 60-second cache could hide a cancellation made just before this ran.
     subscription = stripe.Subscription.retrieve(stripe_subscription_id).to_dict()
     status = subscription.get('status')
@@ -689,10 +668,8 @@ def send_renewal_reminder_email_task(
             renewal_date + relativedelta(years=1), output_pattern=BRAZE_DATE_FORMAT_2,
         ),
         license_count=first_item.get('quantity'),
-        renewal_amount=format_cents_for_user_display(upcoming_invoice['amount_due']),
-        price_per_license=_format_price_per_license(upcoming_invoice),
-        payment_method=_get_renewal_card_display(subscription),
-        with_billing_url=True,
+        renewal_amount=format_cents_for_user_display(upcoming_invoice.amount_due),
+        payment_method=_get_renewal_payment_method_display(subscription),
     )
 
 
@@ -736,7 +713,6 @@ def send_renewal_cancellation_confirmation_email_task(checkout_intent_id: int, s
         'renewal cancellation confirmation email',
         period_end_date=_format_braze_date(ends_at),
         license_count=first_item.get('quantity'),
-        with_billing_url=True,
     )
 
 
@@ -786,8 +762,7 @@ def send_renewal_reinstatement_email_task(checkout_intent_id: int, stripe_subscr
         license_count=first_item.get('quantity'),
         renewal_amount=format_cents_for_user_display(upcoming_invoice['amount_due']),
         price_per_license=_format_price_per_license(upcoming_invoice),
-        payment_method=_get_renewal_card_display(subscription),
-        with_billing_url=True,
+        payment_method=_get_renewal_payment_method_display(subscription),
     )
 
 
@@ -844,8 +819,7 @@ def send_renewal_failed_payment_email_task(checkout_intent_id: int, stripe_subsc
         license_count=first_item.get('quantity'),
         amount_due=format_cents_for_user_display(amount_due) if amount_due is not None else None,
         invoice_url=latest_invoice.get('hosted_invoice_url'),
-        payment_method=_get_renewal_card_display(subscription),
-        with_billing_url=True,
+        payment_method=_get_renewal_payment_method_display(subscription),
     )
 
 
@@ -875,9 +849,6 @@ def send_renewal_receipt_email_task(checkout_intent_id: int, invoice_data: dict)
         price_per_license=_format_price_per_license(invoice_data),
         invoice_number=invoice_data.get('number'),
         invoice_url=invoice_data.get('hosted_invoice_url'),
-        with_billing_url=True,
-        renewal_amount=format_cents_for_user_display(upcoming_invoice.amount_due),
-        payment_method=_get_renewal_payment_method_display(subscription),
     )
 
 
@@ -1129,9 +1100,18 @@ def send_trial_ending_reminder_email_task(checkout_intent_id):
         )
         license_count = first_item.quantity
 
+        # Get payment method details with card brand
         payment_method_info = ""
         if subscription.default_payment_method:
-            payment_method_info = _get_card_display(subscription.default_payment_method)
+            payment_method = stripe.PaymentMethod.retrieve(
+                subscription.default_payment_method
+            )
+            if payment_method.type == "card":
+                brand = (
+                    payment_method.card.brand.capitalize()
+                )  # e.g., "Visa", "Mastercard"
+                last4 = payment_method.card.last4
+                payment_method_info = f"{brand} ending in {last4}"
 
         total_paid_amount_formatted = "$0.00 USD"
         if subscription.id:
