@@ -38,6 +38,27 @@ settings end a failed subscription as `unpaid` or leave it `past_due` instead of
 `True` after year 1 has expired. Anything that reads it (such as a grace banner) should also check that the
 grace week (`period.start + 7 days`) hasn't passed.
 
+## Admin portal: failed renewal payment banner
+
+`GET /api/v1/billing-management/subscription/` returns the banner's data as `renewal_payment` (null otherwise,
+and always null with the switch off). It reads only stored data: no Stripe call and no extra model field.
+
+| `state` | When | Response |
+| --- | --- | --- |
+| `grace_period` | The flag is set, the subscription is `past_due` and the grace week hasn't ended | The `past_due` subscription. Any other `past_due` subscription still returns `{}` |
+| `recovered` | The subscription is `active`, the flag is cleared, its history shows it was set since the renewal date, and the grace week ended less than a week ago | The subscription, as usual |
+
+- The renewal date is the latest subscription event's `subscription_period_start`: Stripe starts the new period
+  when it creates the renewal invoice, paid or not. `grace_period_ends_at` adds `ANNUAL_RENEWAL_GRACE_PERIOD`, the
+  same date year 1's License Manager expiration is extended to. `current_period_end` is the new term's end.
+- Don't derive these dates from `CheckoutIntent.modified`: any save moves it (the Django admin, provisioning), and
+  it is when the webhook was processed, not the renewal date.
+- A flag that is set while the subscription is already `active` again (paid, renewal not processed yet) returns
+  no state, so the portal can't show the success state before the renewal exists.
+- `payment_method_id` is the subscription's own `default_payment_method` from the stored event. It is null when
+  Stripe charges the customer's default instead (`is_default` in `GET payment-methods`).
+- Showing the success state once is the portal's job.
+
 ## Processing a paid renewal
 
 1. `resolve_renewal_product()` checks the invoice's Stripe Prices: each one must resolve to the checkout

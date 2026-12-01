@@ -636,6 +636,31 @@ class TransactionsListResponseSerializer(serializers.Serializer):
 
 
 # pylint: disable=abstract-method
+class RenewalPaymentResponseSerializer(serializers.Serializer):
+    """
+    A paid-to-paid renewal whose charge failed, for the admin portal's failed renewal payment banner.
+    """
+    state = serializers.CharField(
+        help_text=(
+            'grace_period while the renewal is unpaid and the current plan is kept active; '
+            'recovered once it is paid'
+        ),
+    )
+    renewal_date = serializers.IntegerField(
+        help_text='Unix timestamp of the renewal date, when the new term starts',
+    )
+    grace_period_ends_at = serializers.IntegerField(
+        help_text='Unix timestamp of the end of the grace period (the renewal date plus 7 days). If the renewal is '
+                  'still unpaid then, the plan expires and learners move to audit access',
+    )
+    payment_method_id = serializers.CharField(
+        allow_null=True,
+        help_text="The subscription's own default payment method, which Stripe charges first. Null when it has none, "
+                  "so the Stripe customer's default payment method is charged",
+    )
+
+
+# pylint: disable=abstract-method
 class StripeSubscriptionResponseSerializer(serializers.Serializer):
     """
     Response serializer for a Stripe subscription object.
@@ -695,6 +720,12 @@ class StripeSubscriptionResponseSerializer(serializers.Serializer):
         required=False,
         allow_null=True,
         help_text='Academy display name for academy-backed (Essentials) products, otherwise null',
+    )
+    renewal_payment = RenewalPaymentResponseSerializer(
+        required=False,
+        allow_null=True,
+        help_text='Set while a failed renewal charge is in its grace period, and for a week after that once it is '
+                  'paid; otherwise null. current_period_end is then the end of the new term',
     )
 
 

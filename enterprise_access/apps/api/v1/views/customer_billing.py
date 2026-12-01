@@ -38,7 +38,11 @@ from enterprise_access.apps.customer_billing.api import (
     get_stripe_customer_id_for_enterprise,
     is_top_up_enabled
 )
-from enterprise_access.apps.customer_billing.constants import TOP_UP_ERRORS
+from enterprise_access.apps.customer_billing.constants import (
+    TOP_UP_ERRORS,
+    RenewalPaymentState,
+    StripeSubscriptionStatus
+)
 from enterprise_access.apps.customer_billing.models import (
     CheckoutIntent,
     SelfServiceSubscriptionRenewal,
@@ -51,8 +55,12 @@ from enterprise_access.apps.customer_billing.pricing_api import (
     get_ssp_product_pricing
 )
 from enterprise_access.apps.customer_billing.stripe_api import get_stripe_customer
-from enterprise_access.apps.customer_billing.stripe_event_handlers import StripeEventHandler
+from enterprise_access.apps.customer_billing.stripe_event_handlers import (
+    ANNUAL_RENEWAL_GRACE_PERIOD,
+    StripeEventHandler
+)
 from enterprise_access.apps.subsidy_access_policy.models import SubsidyAccessPolicy
+from enterprise_access.toggles import ssp_paid_renewal_enabled
 
 from .constants import CHECKOUT_INTENT_EXAMPLES, ERROR_RESPONSES, PATCH_REQUEST_EXAMPLES
 from .subsidy_access_policy import SubsidyAPIUnavailableException
@@ -859,6 +867,44 @@ class BillingManagementViewSet(viewsets.ViewSet):
         Returns Teams for non-academy products and Essentials for academy-backed products.
         """
         return SSP_PRODUCT_TYPE_ESSENTIALS if checkout_intent.ssp_product.academy_uuid else SSP_PRODUCT_TYPE_TEAMS
+
+    @staticmethod
+    def _get_renewal_payment(checkout_intent, subscription_summary):
+        """
+        Return the admin portal's failed renewal payment banner data, or None.
+
+        The renewal date is the start of the subscription's current period: Stripe starts the new period when it
+        creates the renewal invoice, paid or not. ``grace_period``: the renewal charge failed and the current plan is
+        kept active until the renewal date plus ``ANNUAL_RENEWAL_GRACE_PERIOD`` (its License Manager expiration).
+        ``recovered``: the renewal was paid, which clears ``in_renewal_grace_period``, and the flag's history shows it
+        was set in this term. Payment can only clear within the grace period, so this lasts for one more grace period:
+        at least a week after the payment.
+        """
+        renewal_date = subscription_summary.subscription_period_start
+        if not (ssp_paid_renewal_enabled() and renewal_date):
+            return None
+        grace_period_ends_at = renewal_date + ANNUAL_RENEWAL_GRACE_PERIOD
+        now = timezone.now()
+        subscription_status = subscription_summary.subscription_status
+        if checkout_intent.in_renewal_grace_period:
+            if subscription_status != StripeSubscriptionStatus.PAST_DUE or now >= grace_period_ends_at:
+                return None
+            state = RenewalPaymentState.GRACE_PERIOD
+        elif (
+            subscription_status == StripeSubscriptionStatus.ACTIVE and
+            now < grace_period_ends_at + ANNUAL_RENEWAL_GRACE_PERIOD and
+            checkout_intent.history.filter(in_renewal_grace_period=True, history_date__gte=renewal_date).exists()
+        ):
+            state = RenewalPaymentState.RECOVERED
+        else:
+            return None
+        subscription = subscription_summary.stripe_event_data.data.get('data', {}).get('object', {})
+        return {
+            'state': state,
+            'renewal_date': int(renewal_date.timestamp()),
+            'grace_period_ends_at': int(grace_period_ends_at.timestamp()),
+            'payment_method_id': subscription.get('default_payment_method'),
+        }
 
     def _get_active_subscription_for_customer(self, stripe_customer_id):
         """
@@ -1902,8 +1948,9 @@ class BillingManagementViewSet(viewsets.ViewSet):
             if not subscription_summary:
                 return Response({}, status=status.HTTP_200_OK)
 
-            # Check if subscription status indicates an active subscription
-            if subscription_summary.subscription_status not in ['active', 'trialing']:
+            # Only an active or trialing subscription is returned, or a past_due one in its renewal grace period
+            renewal_payment = self._get_renewal_payment(checkout_intent, subscription_summary)
+            if subscription_summary.subscription_status not in ['active', 'trialing'] and not renewal_payment:
                 return Response({}, status=status.HTTP_200_OK)
 
             # Get the latest invoice event for pricing data (invoice_unit_amount, invoice_quantity)
@@ -1955,6 +2002,7 @@ class BillingManagementViewSet(viewsets.ViewSet):
                 'yearly_amount': yearly_amount,
                 'license_count': license_count,
                 'academy_name': getattr(checkout_intent.ssp_product, 'academy_title', None),
+                'renewal_payment': renewal_payment,
             }
 
             serializer = serializers.StripeSubscriptionResponseSerializer(data=sub_data)

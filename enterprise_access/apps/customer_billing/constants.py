@@ -249,6 +249,14 @@ class StripeSubscriptionStatus(StrEnum):
     PAUSED = 'paused'
 
 
+class RenewalPaymentState(StrEnum):
+    """
+    State of a failed paid-to-paid renewal charge, for the admin portal's failed renewal payment banner.
+    """
+    GRACE_PERIOD = 'grace_period'
+    RECOVERED = 'recovered'
+
+
 # Per subscription docs above: "If subscription collection_method=charge_automatically,
 # it becomes past_due when payment is required but cannot be paid
 # (due to failed payment or awaiting additional user actions).
