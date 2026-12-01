@@ -2,7 +2,7 @@
 Models for customer billing app.
 """
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Self
 from uuid import uuid4
@@ -35,7 +35,7 @@ from .constants import (
     CheckoutIntentState,
     LearnerCreditTopUpState
 )
-from .utils import datetime_from_timestamp
+from .utils import datetime_from_timestamp, get_subscription_period
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -1059,6 +1059,19 @@ class SelfServiceSubscriptionRenewal(TimeStampedModel):
         self.processed_at = timezone.now()
         self.save(update_fields=['processed_at', 'modified'])
 
+    @classmethod
+    def for_stripe_period(cls, stripe_subscription_id: str, period_start: datetime) -> models.QuerySet:
+        """
+        Return the renewals of this Stripe subscription for the period starting at ``period_start``.
+
+        Matches on the UTC date of ``effective_date`` (ADR 0035). Both sides are UTC: ``effective_date__date``
+        because of USE_TZ=True and TIME_ZONE="UTC", and ``period_start`` when it comes from datetime_from_timestamp.
+        """
+        return cls.objects.filter(
+            stripe_subscription_id=stripe_subscription_id,
+            effective_date__date=period_start.date(),
+        )
+
 
 class StripeEventData(TimeStampedModel):
     """
@@ -1330,15 +1343,7 @@ class StripeEventSummary(TimeStampedModel):
                 subscription_obj.get('cancel_at')
             )
 
-            if 'items' not in subscription_obj or not subscription_obj['items'].get('data', []):
-                return
-            first_item = subscription_obj['items']['data'][0]
-            self.subscription_period_start = self._timestamp_to_datetime(
-                first_item.get('current_period_start')
-            )
-            self.subscription_period_end = self._timestamp_to_datetime(
-                first_item.get('current_period_end')
-            )
+            self.subscription_period_start, self.subscription_period_end = get_subscription_period(subscription_obj)
 
         # Extract invoice-specific fields
         elif self.stripe_object_type == 'invoice' or self.event_type.startswith('invoice'):
