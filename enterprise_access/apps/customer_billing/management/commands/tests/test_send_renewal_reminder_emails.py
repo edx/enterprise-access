@@ -83,19 +83,25 @@ class SendRenewalReminderEmailsCommandTests(TestCase):
         ])
 
     @ddt.data(
-        # 40-day window: [40 days, 41 days)
-        (timedelta(days=39, hours=23, minutes=59), None),
-        (timedelta(days=40), 'renewal_reminder_40_day'),
-        (timedelta(days=40, hours=23, minutes=59), 'renewal_reminder_40_day'),
-        (timedelta(days=41), None),
-        # 72-hour window: [72 hours, 96 hours)
-        (timedelta(hours=71, minutes=59), None),
-        (timedelta(hours=72), 'renewal_reminder_72_hour'),
-        (timedelta(hours=95, minutes=59), 'renewal_reminder_72_hour'),
-        (timedelta(hours=96), None),
+        # Just before the 40-day window [40 days, 41 days): yesterday's run sent it.
+        {'time_to_renewal': timedelta(days=39, hours=23, minutes=59), 'email_type': None},
+        # The start of the 40-day window.
+        {'time_to_renewal': timedelta(days=40), 'email_type': 'renewal_reminder_40_day'},
+        # The end of the 40-day window.
+        {'time_to_renewal': timedelta(days=40, hours=23, minutes=59), 'email_type': 'renewal_reminder_40_day'},
+        # Just after the 40-day window: tomorrow's run sends it.
+        {'time_to_renewal': timedelta(days=41), 'email_type': None},
+        # Just before the 72-hour window [72 hours, 96 hours).
+        {'time_to_renewal': timedelta(hours=71, minutes=59), 'email_type': None},
+        # The start of the 72-hour window.
+        {'time_to_renewal': timedelta(hours=72), 'email_type': 'renewal_reminder_72_hour'},
+        # The end of the 72-hour window: the "72-hour" reminder can go out almost 96 hours ahead.
+        {'time_to_renewal': timedelta(hours=95, minutes=59), 'email_type': 'renewal_reminder_72_hour'},
+        # Just after the 72-hour window.
+        {'time_to_renewal': timedelta(hours=96), 'email_type': None},
     )
     @ddt.unpack
-    def test_queues_reminder_only_for_renewal_in_window(self, time_to_renewal, email_type, mock_task):
+    def test_queues_reminder_only_for_renewal_in_window(self, mock_task, time_to_renewal, email_type):
         """A paid subscription gets a reminder only from the run whose day-long window its renewal falls in."""
         self._add_paid_subscription(NOW + time_to_renewal)
 
@@ -105,13 +111,17 @@ class SendRenewalReminderEmailsCommandTests(TestCase):
         self._assert_queued(mock_task, *expected)
 
     @ddt.data(
+        # The latest event shows the last payment failed.
         {'latest': {'status': 'past_due'}},
+        # The latest event shows the subscription ended.
         {'latest': {'status': 'canceled'}},
+        # The latest event schedules a cancellation.
         {'latest': {'cancel_at': _timestamp(RENEWAL)}},
         # The renewal date moved since the earlier event.
         {'latest': {'period_end': NOW + timedelta(days=200)}},
-        # The latest event isn't linked to a checkout intent, or has no period end.
+        # The latest event isn't linked to a checkout intent.
         {'latest': {'checkout_intent': None}},
+        # The latest event has no period end.
         {'latest': {'period_end': None}},
         # Only a $0 (trial) invoice: not a paid-to-paid renewal.
         {'amount_paid': 0},
@@ -142,18 +152,32 @@ class SendRenewalReminderEmailsCommandTests(TestCase):
 
         self._assert_queued(mock_task, ('sub_40', 'renewal_reminder_40_day'), ('sub_72', 'renewal_reminder_72_hour'))
 
+    # Delays and the renewal's distance past the windows' boundary are in seconds.
     @ddt.data(
-        # (email type, lead time, first run's start delay, next day's start delay, renewal past the boundary), in s.
-        # The next day's run starts later than today's: measured from the start time, the windows leave a gap.
-        ('renewal_reminder_40_day', timedelta(days=40), 0, 120, 60),
-        ('renewal_reminder_72_hour', timedelta(hours=72), 0, 120, 60),
-        # The next day's run starts earlier than today's: measured from the start time, the windows overlap.
-        ('renewal_reminder_40_day', timedelta(days=40), 30, 5, 10),
-        ('renewal_reminder_72_hour', timedelta(hours=72), 30, 5, 10),
+        # 40 days: the next day's run starts later than today's, so windows measured from the start time leave a gap.
+        {
+            'email_type': 'renewal_reminder_40_day', 'lead_time': timedelta(days=40),
+            'first_delay': 0, 'second_delay': 120, 'seconds_past_boundary': 60,
+        },
+        # 72 hours: the same gap.
+        {
+            'email_type': 'renewal_reminder_72_hour', 'lead_time': timedelta(hours=72),
+            'first_delay': 0, 'second_delay': 120, 'seconds_past_boundary': 60,
+        },
+        # 40 days: the next day's run starts earlier than today's, so windows measured from the start time overlap.
+        {
+            'email_type': 'renewal_reminder_40_day', 'lead_time': timedelta(days=40),
+            'first_delay': 30, 'second_delay': 5, 'seconds_past_boundary': 10,
+        },
+        # 72 hours: the same overlap.
+        {
+            'email_type': 'renewal_reminder_72_hour', 'lead_time': timedelta(hours=72),
+            'first_delay': 30, 'second_delay': 5, 'seconds_past_boundary': 10,
+        },
     )
     @ddt.unpack
     def test_start_delay_neither_skips_nor_repeats_a_reminder(
-        self, email_type, lead_time, first_delay, second_delay, seconds_past_boundary, mock_task,
+        self, mock_task, email_type, lead_time, first_delay, second_delay, seconds_past_boundary,
     ):
         """Two daily runs starting late by different amounts send a renewal at their windows' boundary one reminder."""
         self._add_paid_subscription(NOW + timedelta(days=1) + lead_time + timedelta(seconds=seconds_past_boundary))

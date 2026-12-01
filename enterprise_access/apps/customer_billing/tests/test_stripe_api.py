@@ -531,11 +531,12 @@ class TestStripeCacheDecorator(TestCase):
 
     @ddt.data(
         # One argument: the key the billing views rebuild to drop a cached customer.
-        (('cus_1',), {}, 'stripe_lookup_cus_1'),
-        # Every other argument is part of the key, so e.g. each of a customer's subscriptions gets its own
-        # upcoming invoice, and a lookup by another status isn't answered from the default status's entry.
-        (('cus_1', 'sub_1'), {}, 'stripe_lookup_cus_1:sub_1'),
-        (('cus_1',), {'status': 'active'}, 'stripe_lookup_cus_1:status=active'),
+        {'args': ('cus_1',), 'kwargs': {}, 'expected_key': 'stripe_lookup_cus_1'},
+        # A second positional argument is in the key, so each of a customer's subscriptions gets its own
+        # upcoming invoice.
+        {'args': ('cus_1', 'sub_1'), 'kwargs': {}, 'expected_key': 'stripe_lookup_cus_1:sub_1'},
+        # A keyword argument is in the key, so a lookup by another status isn't answered from the default's entry.
+        {'args': ('cus_1',), 'kwargs': {'status': 'active'}, 'expected_key': 'stripe_lookup_cus_1:status=active'},
     )
     @ddt.unpack
     def test_cache_key_holds_every_argument(self, args, kwargs, expected_key):

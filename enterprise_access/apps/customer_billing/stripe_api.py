@@ -315,7 +315,7 @@ def get_stripe_trialing_subscription(
 @stripe_cache()
 def get_upcoming_invoice(stripe_customer_id: str, stripe_subscription_id: str):
     """
-    Retrieve the upcoming invoice for a subscription in the trial period.
+    Preview the next invoice of a subscription: the one that ends its trial, or renews a paid term.
 
     Args:
         stripe_customer_id (str): The Stripe Customer ID to search subscriptions for.

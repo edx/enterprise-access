@@ -245,22 +245,28 @@ this: ``invoice.upcoming`` fires at a single lead time set in the Stripe dashboa
 * For each lead time in ``RENEWAL_REMINDER_LEAD_TIMES``, the command picks the subscriptions whose term ends between
   ``lead time`` and one day later, measured from the start of the hour the run began in, not the exact start time
   (architecture pattern 29). Back-to-back daily windows then give each renewal exactly one of each reminder, at most
-  that start delay late, as long as every run starts within its scheduled hour.
+  that start delay late, as long as every run starts within its scheduled hour. So the "72-hour" reminder goes out
+  between 72 and 96 hours before the renewal, and the "40-day" one between 40 and 41 days before.
 * A missed run is not made up, and a second run on the same day sends again, so turn Braze re-eligibility on for both
   campaigns, with a window of a few days. With it off, an admin only ever gets each reminder for the first renewal.
+  *Known limitation:* the window is per admin, not per subscription. When a company has two plans (e.g. two Essentials
+  academies) renewing within it, each admin gets only the first plan's reminder, and Braze silently drops the other.
 * Candidates come from ``StripeEventSummary``: an ``invoice.paid`` above $0 must exist for the subscription (trials
   are left to the trial ending reminder), and its latest subscription event must show it ``active``, with no
   ``cancel_at`` and the period end in the window.
 * ``send_renewal_reminder_email_task`` reads the subscription from Stripe again, uncached, and sends nothing if it is
   no longer active or a cancellation is scheduled. The renewal amount is the ``amount_due`` of Stripe's preview of the
   next invoice (``get_upcoming_invoice``), so coupons and pending invoice items (e.g. a CS adjustment) count. The
-  price per license is that preview's subscription line after its discounts, divided by its quantity. The payment
-  method is the subscription's, else the Stripe Customer's default; one Stripe can't find is left blank rather than
-  stopping the email. Transient Stripe and Braze errors retry.
+  payment method is the subscription's, else the Stripe Customer's default, described as e.g. "Visa ending in 4242" or
+  "Bank account ending in 6789". Transient Stripe and Braze errors retry.
 * Campaigns: ``BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID`` and ``BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID``,
   each shared by Teams and Essentials via ``product_type``. Trigger properties: ``renewal_date``, ``new_term_end_date``,
-  ``license_count``, ``renewal_amount``, ``price_per_license``, ``payment_method``, ``billing_url`` (the admin portal's
-  Billing tab) and the common ``product_type``, ``product_type_display``, ``academy_name`` and ``organization``.
+  ``license_count``, ``renewal_amount``, ``payment_method``, and the ones every paid lifecycle email gets:
+  ``product_type``, ``product_type_display``, ``academy_name``, ``organization`` and ``billing_url`` (the admin
+  portal's Billing tab).
+* The Braze templates need fallback text for two values that can be missing. ``payment_method`` is left out when
+  there is no payment method, Stripe can't find it, or it is neither a card nor a US bank account. The admin's first
+  name isn't sent: Braze reads it from the user profile, and an admin without an LMS account has no name there.
 
 Braze Campaign Summary
 ----------------------
