@@ -18,7 +18,7 @@ annotated-types==0.8.0
     # via
     #   -r requirements/validation.txt
     #   pydantic
-anthropic==2.14.0
+anthropic==2.16.0
     # via -r requirements/validation.txt
 anyio==4.16.0
     # via
@@ -33,7 +33,7 @@ asgiref==3.13.0
     #   django-cors-headers
     #   django-countries
     #   social-auth-app-django
-astroid==4.3.4
+astroid==4.4.0
     # via
     #   -r requirements/validation.txt
     #   pylint
@@ -61,7 +61,7 @@ build==1.6.1
     # via
     #   -r requirements/pip-tools.txt
     #   pip-tools
-cachetools==8.0.3
+cachetools==8.0.5
     # via
     #   -r requirements/validation.txt
     #   tox
@@ -128,13 +128,13 @@ colorama==0.4.6
     #   tox
 confluent-kafka[avro,schema-registry]==2.6.1
     # via -r requirements/validation.txt
-coverage[toml]==7.17.5
+coverage[toml]==7.18.0
     # via
     #   -r requirements/validation.txt
     #   pytest-cov
 crispy-bootstrap5==2026.9
     # via -r requirements/validation.txt
-cryptography==50.0.2
+cryptography==51.0.0
     # via
     #   -r requirements/validation.txt
     #   pyjwt
@@ -259,7 +259,7 @@ docstring-parser==0.18.0
     # via
     #   -r requirements/validation.txt
     #   anthropic
-docutils==0.23
+docutils==0.23.1
     # via
     #   -r requirements/validation.txt
     #   readme-renderer
@@ -346,11 +346,11 @@ h11==0.16.0
     # via
     #   -r requirements/validation.txt
     #   httpcore2
-httpcore2==2.16.2
+httpcore2==2.17.0
     # via
     #   -r requirements/validation.txt
     #   httpx2
-httpx2==2.16.2
+httpx2==2.17.0
     # via
     #   -r requirements/validation.txt
     #   anthropic
@@ -432,7 +432,7 @@ kombu==5.7.0
     # via
     #   -r requirements/validation.txt
     #   celery
-lxml[html-clean]==6.2.0
+lxml[html-clean]==6.2.1
     # via
     #   edx-i18n-tools
     #   lxml-html-clean
@@ -480,7 +480,7 @@ oauthlib==4.0.1
     #   -r requirements/validation.txt
     #   requests-oauthlib
     #   social-auth-core
-openai==3.60.0
+openai==3.62.2
     # via -r requirements/validation.txt
 openedx-atlas==0.7.2
     # via -r requirements/validation.txt
@@ -488,7 +488,7 @@ openedx-events==11.3.0
     # via
     #   -r requirements/validation.txt
     #   edx-event-bus-kafka
-opentelemetry-api==1.45.2
+opentelemetry-api==1.45.3
     # via
     #   -r requirements/validation.txt
     #   anthropic
@@ -571,7 +571,7 @@ pyjwt[crypto]==2.15.1
     #   edx-drf-extensions
     #   edx-rest-api-client
     #   social-auth-core
-pylint==4.1.4
+pylint==4.1.5
     # via
     #   -r requirements/validation.txt
     #   edx-lint
@@ -629,7 +629,7 @@ python-dateutil==2.9.0.post0
     #   analytics-python
     #   celery
     #   freezegun
-python-discovery==1.9.8
+python-discovery==1.9.9
     # via
     #   -r requirements/validation.txt
     #   tox
@@ -725,7 +725,7 @@ sniffio==1.3.1
     #   -r requirements/validation.txt
     #   anthropic
     #   openai
-snowballstemmer==3.1.1
+snowballstemmer==3.2.1
     # via
     #   -r requirements/validation.txt
     #   pydocstyle
@@ -771,7 +771,7 @@ tomlkit==0.15.3
     #   edx-lint
     #   pylint
     #   snowflake-connector-python
-tox==4.67.17
+tox==4.67.19
     # via -r requirements/validation.txt
 truststore==0.10.5
     # via
