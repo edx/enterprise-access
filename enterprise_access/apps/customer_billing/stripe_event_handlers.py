@@ -68,6 +68,13 @@ SUBSCRIPTION_EXISTS_STATUSES = (
 )
 
 
+class StripeEventIgnored(Exception):
+    """
+    Raised by a handler that ignored its event without applying it. The webhook still succeeds, but the event isn't
+    marked handled, so a later event doesn't compare with it as the last applied state.
+    """
+
+
 class CheckoutIntentLookupError(Exception):
     """Raised when CheckoutIntent cannot be found by UUID or ID."""
 
@@ -383,6 +390,19 @@ def _is_superseded_subscription_event(event: stripe.Event, stripe_subscription_i
         event_type__in=('customer.subscription.updated', 'customer.subscription.deleted'),
         stripe_event_created_at__gt=datetime_from_timestamp(event.created),
     ).exists()
+
+
+def _last_applied_subscription_summary(checkout_intent: CheckoutIntent, event: stripe.Event, stripe_subscription_id):
+    """
+    Return the summary of this subscription's last event before ``event`` whose handling succeeded, or None.
+
+    A failed event's summary is saved before its handler runs, so the last received event may never have been
+    applied. Events received before ``handled_at`` was added (migration 0021, no backfill) were never marked
+    handled, so when the subscription has no handled event this falls back to its last received event.
+    """
+    lookup = {'stripe_object_type': 'subscription', 'stripe_subscription_id': stripe_subscription_id}
+    handled = checkout_intent.previous_summary(event, stripe_event_data__handled_at__isnull=False, **lookup)
+    return handled or checkout_intent.previous_summary(event, **lookup)
 
 
 def _update_renewal_cancellation_state(
@@ -1089,7 +1109,11 @@ class StripeEventHandler:
                     )
                     return
                 event_record = persist_stripe_event(event)
-                handler_method(event)
+                try:
+                    handler_method(event)
+                except StripeEventIgnored:
+                    logger.info(f'[StripeEventHandler] {event_short_repr} ignored; not marking it handled.')
+                    return
                 # Mark event as handled if we persisted it successfully and no exception was raised
                 if event_record is not None:
                     event_record.refresh_from_db()
@@ -1364,7 +1388,7 @@ class StripeEventHandler:
                 'a later event for the subscription has already been received',
                 event.id, subscription['id'], subscription.get('status'), subscription.get('cancel_at'),
             )
-            return
+            raise StripeEventIgnored
 
         # Pending update
         pending_update = subscription.get("pending_update")
@@ -1398,12 +1422,9 @@ class StripeEventHandler:
             )
 
         # Compare with the last event whose handling succeeded, not just the last one received: a failed event's
-        # summary is saved before its handler runs, and its retry is skipped once this newer event is received
-        # (see _is_superseded_subscription_event), so this event must do the work the failed one didn't.
-        previous_summary = checkout_intent.previous_summary(
-            event, stripe_object_type='subscription', stripe_subscription_id=subscription['id'],
-            stripe_event_data__handled_at__isnull=False,
-        )
+        # retry is skipped once this newer event is received (see _is_superseded_subscription_event), so this
+        # event must do the work the failed one didn't.
+        previous_summary = _last_applied_subscription_summary(checkout_intent, event, subscription['id'])
         if not previous_summary:
             logger.warning(
                 'No previous subscription summary for stripe subscription %s, event %s',
@@ -1455,6 +1476,14 @@ class StripeEventHandler:
                 f"Subscription {subscription['id']} was reinstated (cancellation reversed). "
                 f"Processing reinstatement notification for checkout_intent uuid={checkout_intent.uuid}"
             )
+            # Audit trail (ENT-11535). A reinstatement always follows the event that scheduled the cancellation, so
+            # previous_summary exists here, also when the subscription's events predate handled_at.
+            logger.info(
+                '[SSPSubscriptionReinstatement] outcome=reinstated checkout_intent_uuid=%s enterprise_slug=%s '
+                'stripe_subscription_id=%s event_id=%s status=%s prior_cancel_at=%s',
+                checkout_intent.uuid, checkout_intent.enterprise_slug, subscription['id'], event.id,
+                current_status, prior_cancel_at.isoformat(),
+            )
             # Other statuses (e.g. past_due, paused, unpaid) are intentionally not notified.
             if current_status == StripeSubscriptionStatus.TRIALING:
                 send_trial_reinstatement_email_task.delay(checkout_intent_id=checkout_intent.id)
@@ -1486,10 +1515,7 @@ class StripeEventHandler:
         )
 
         # The last successfully handled event, as in subscription_updated.
-        previous_summary = checkout_intent.previous_summary(
-            event, stripe_object_type='subscription', stripe_subscription_id=subscription['id'],
-            stripe_event_data__handled_at__isnull=False,
-        )
+        previous_summary = _last_applied_subscription_summary(checkout_intent, event, subscription['id'])
         paid_up = _was_paid_up_when_deleted(checkout_intent, previous_summary, subscription)
         access_ends_at = _get_paid_access_end_after_early_deletion(subscription, paid_up)
         if access_ends_at:

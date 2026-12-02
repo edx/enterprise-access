@@ -1208,6 +1208,8 @@ class TestStripeEventHandler(TestCase):
         # Paid up, deleted before the period end (e.g. an immediate cancel in the Stripe Dashboard): access, the
         # portal's cancel date and the emails all run to the period end.
         {'keeps_current_plan': True, 'cancel_at': 'period_end', 'email_at': 'period_end'},
+        # Same, but the last event predates handled_at (migration 0021), so it was never marked handled.
+        {'prior_handled': False, 'keeps_current_plan': True, 'cancel_at': 'period_end', 'email_at': 'period_end'},
         # Same, but the webhook arrives after the period end: still early, compared with Stripe's ended_at.
         {
             'ended_at': -timedelta(days=10), 'period_end': -timedelta(days=5),
@@ -1273,6 +1275,7 @@ class TestStripeEventHandler(TestCase):
         keeps_current_plan, cancel_at, email_at,
         switch_on=True,
         prior_status=StripeSubscriptionStatus.ACTIVE,
+        prior_handled=True,
         in_grace_period=False,
         reason='cancellation_requested',
         ended_at=timedelta(0),
@@ -1304,7 +1307,9 @@ class TestStripeEventHandler(TestCase):
             effective_date=period_start_at + renewal_effective_date,
             subscription_cancel_at=now,
         )
-        self._create_existing_event_data_records(subscription_id, subscription_status=prior_status)
+        self._create_existing_event_data_records(
+            subscription_id, subscription_status=prior_status, unhandled=not prior_handled,
+        )
         self.checkout_intent.enterprise_uuid = uuid.uuid4()
         self.checkout_intent.in_renewal_grace_period = in_grace_period
         self.checkout_intent.save(update_fields=['enterprise_uuid', 'in_renewal_grace_period'])
@@ -1826,6 +1831,114 @@ class TestStripeEventHandler(TestCase):
         renewal.refresh_from_db()
         self.assertTrue(renewal.is_canceled)
         self.assertEqual(renewal.subscription_cancel_at, cancel_at)
+
+    @ddt.data(
+        # Cancellation scheduled: paid cancellation email.
+        {'prior_cancel_at': None, 'cancel_at': 1900000000, 'status': StripeSubscriptionStatus.ACTIVE,
+         'expect': 'cancellation'},
+        # Cancellation reversed: paid reinstatement email.
+        {'prior_cancel_at': 1900000000, 'cancel_at': None, 'status': StripeSubscriptionStatus.ACTIVE,
+         'expect': 'reinstatement'},
+        # Status change, e.g. a failed renewal charge: handled.
+        {'prior_cancel_at': None, 'cancel_at': None, 'status': StripeSubscriptionStatus.PAST_DUE,
+         'expect': 'status_change'},
+    )
+    @ddt.unpack
+    @mock.patch(f'{HANDLERS_MODULE}._handle_subscription_updated_status_updates')
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_reinstatement_email_task')
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_cancellation_email_task')
+    def test_subscription_updated_compares_with_event_from_before_handled_at(
+        self, mock_cancellation_email, mock_reinstatement_email, mock_status_updates,
+        prior_cancel_at, cancel_at, status, expect,
+    ):
+        """
+        Events received before handled_at was added (migration 0021) were never marked handled. When the
+        subscription has no handled event, the update compares with its last received event, as it did before
+        handled_at was used, and still sends the email or handles the status change.
+        """
+        subscription_id = 'sub_test_legacy_history'
+        _, legacy_summary = self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.ACTIVE, unhandled=True,
+        )
+        legacy_summary.subscription_cancel_at = datetime_from_timestamp(prior_cancel_at) if prior_cancel_at else None
+        legacy_summary.save()
+        subscription_data = {
+            'id': subscription_id,
+            'status': status,
+            'metadata': self._create_mock_stripe_subscription(self.checkout_intent),
+        }
+        if cancel_at:
+            subscription_data['cancel_at'] = cancel_at
+
+        StripeEventHandler.dispatch(self._create_mock_stripe_event('customer.subscription.updated', subscription_data))
+
+        self.assertEqual(mock_cancellation_email.delay.called, expect == 'cancellation')
+        self.assertEqual(mock_reinstatement_email.delay.called, expect == 'reinstatement')
+        self.assertEqual(mock_status_updates.called, expect == 'status_change')
+
+    @mock.patch(f'{HANDLERS_MODULE}._handle_subscription_updated_status_updates')
+    def test_subscription_updated_ignored_event_is_not_marked_handled(self, mock_status_updates):
+        """
+        An update ignored as superseded isn't marked handled: its state was never applied, so a later update
+        doesn't compare with it. Here the newer past_due update failed, an older past_due update arrives after it
+        and is ignored, and the recovery to active is compared with the last applied state (active), not past_due.
+        """
+        subscription_id = 'sub_test_ignored_not_handled'
+        _, active_summary = self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.ACTIVE,
+        )
+        active_summary.stripe_event_created_at = timezone.now() - timedelta(minutes=30)
+        active_summary.save()
+        _, failed_summary = self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.PAST_DUE, unhandled=True,
+        )
+        failed_summary.stripe_event_created_at = timezone.now() - timedelta(minutes=10)
+        failed_summary.save()
+        metadata = self._create_mock_stripe_subscription(self.checkout_intent)
+
+        ignored_event = self._create_mock_stripe_event(
+            'customer.subscription.updated',
+            {'id': subscription_id, 'status': StripeSubscriptionStatus.PAST_DUE, 'metadata': metadata},
+            created=int((timezone.now() - timedelta(minutes=20)).timestamp()),
+        )
+        StripeEventHandler.dispatch(ignored_event)
+
+        self.assertIsNone(StripeEventData.objects.get(event_id=ignored_event.id).handled_at)
+
+        StripeEventHandler.dispatch(self._create_mock_stripe_event(
+            'customer.subscription.updated',
+            {'id': subscription_id, 'status': StripeSubscriptionStatus.ACTIVE, 'metadata': metadata},
+            created=int((timezone.now() - timedelta(minutes=5)).timestamp()),
+        ))
+
+        mock_status_updates.assert_not_called()
+
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_reinstatement_email_task')
+    def test_subscription_updated_reinstatement_writes_audit_log(self, _mock_reinstatement_email):
+        """A reinstatement writes a structured audit line with outcome=reinstated and the subscription id."""
+        subscription_id = 'sub_test_reinstate_audit'
+        _, prior_summary = self._create_existing_event_data_records(
+            subscription_id, subscription_status=StripeSubscriptionStatus.ACTIVE,
+        )
+        prior_summary.subscription_cancel_at = timezone.now() + timedelta(days=30)
+        prior_summary.save()
+        event = self._create_mock_stripe_event('customer.subscription.updated', {
+            'id': subscription_id,
+            'status': StripeSubscriptionStatus.ACTIVE,
+            'metadata': self._create_mock_stripe_subscription(self.checkout_intent),
+        })
+
+        with self.assertLogs(HANDLERS_MODULE, level='INFO') as logs:
+            StripeEventHandler.dispatch(event)
+
+        audit_lines = [line for line in logs.output if 'outcome=reinstated' in line]
+        self.assertEqual(len(audit_lines), 1)
+        self.assertIn(f'checkout_intent_uuid={self.checkout_intent.uuid}', audit_lines[0])
+        self.assertIn(f'stripe_subscription_id={subscription_id}', audit_lines[0])
+        self.assertIn(f'event_id={event.id}', audit_lines[0])
 
     @mock.patch(f'{HANDLERS_MODULE}.send_billing_error_email_task')
     @mock.patch(f'{HANDLERS_MODULE}.cancel_all_future_plans')

@@ -223,7 +223,9 @@ On reinstatement:
   date itself, since the reinstatement is then ignored
 * An update is compared with the subscription's last *successfully handled* event, not the last one received. A
   failed event's summary is saved before its handler runs, and its retry is ignored once a newer event has
-  arrived, so the newer event does the status-change work (e.g. ``past_due`` handling) the failed one didn't
+  arrived, so the newer event does the status-change work (e.g. ``past_due`` handling) the failed one didn't. An
+  ignored (superseded) event isn't marked handled, so it's never the one compared with. A subscription whose events
+  all predate ``handled_at`` (migration 0021, not backfilled) is compared with its last received event instead
 * A checkout intent can have more than one Stripe subscription (e.g. a new one after an earlier one ended). The
   created, updated and deleted handlers only change the renewals of the event's own subscription, and an update is
   compared with that subscription's previous event only, so an ended subscription's state can't leak into a new one

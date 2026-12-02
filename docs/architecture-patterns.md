@@ -308,9 +308,17 @@ reinstatement. Reads that pick the newest summary by `stripe_event_created_at` a
 Since a late event is dropped, the newest event must carry the full state itself. Copy the state from every event
 that has it, not only from the statuses where it usually changes (e.g. sync `cancel_at` for `past_due` too, or a
 reinstatement delivered after a `past_due` update is lost). And compare with the last event whose handler
-*succeeded* (`previous_summary(..., stripe_event_data__handled_at__isnull=False)`): there's no transaction around a
-webhook, so a failed event's summary is saved, and once its retry is dropped as superseded, the next event has to
-do the work it didn't.
+*succeeded* (`_last_applied_subscription_summary()`): there's no transaction around a webhook, so a failed event's
+summary is saved, and once its retry is dropped as superseded, the next event has to do the work it didn't. Two
+caveats. `handled_at` was added in migration 0021 without a backfill, so older events are all NULL: when an object
+has no handled event, fall back to its last received one, or its first event after the change finds no previous
+state at all. And an event the handler ignores has never been applied, so it must not be marked handled: raise
+`StripeEventIgnored`, which the `on_stripe_event` wrapper catches (the webhook still returns 200).
+
+Known gap: the check and the write aren't locked. If two workers handle an older and a newer event for the same
+subscription at the same moment, the older one can pass the check before the newer one's summary is saved. It's
+rare (Stripe would have to deliver both at once). Closing it fully needs a `select_for_update` on the checkout
+intent inside a transaction around the check and the write; webhooks don't run in a transaction today.
 
 Scope every read and write to the event's Stripe subscription, not the whole checkout intent: a checkout intent can
 have several subscriptions (e.g. a new one after an earlier one ended). Filter renewals with
