@@ -1433,6 +1433,7 @@ class StripeEventHandler:
                     event, send_renewal_cancellation_confirmation_email_task,
                     checkout_intent_id=checkout_intent.id,
                     stripe_subscription_id=subscription['id'],
+                    canceled_at_timestamp=event.created,
                 )
             elif current_status == StripeSubscriptionStatus.ACTIVE:
                 logger.info(f"Queuing paid cancellation email for checkout_intent.id={checkout_intent.id}")
@@ -1455,6 +1456,7 @@ class StripeEventHandler:
                     event, send_renewal_reinstatement_email_task,
                     checkout_intent_id=checkout_intent.id,
                     stripe_subscription_id=subscription['id'],
+                    reinstated_at_timestamp=event.created,
                 )
             elif current_status == StripeSubscriptionStatus.ACTIVE:
                 send_paid_reinstatement_email_task.delay(checkout_intent_id=checkout_intent.id)

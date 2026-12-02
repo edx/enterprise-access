@@ -1145,7 +1145,10 @@ class TestStripeEventHandler(TestCase):
         }
 
     def _dispatch_paid_subscription_update(self, prior_status, prior_cancel_at, subscription_data, switch_on):
-        """Dispatch a customer.subscription.updated event after a prior one with the given status and cancel_at."""
+        """
+        Dispatch a customer.subscription.updated event after a prior one with the given status and cancel_at, and
+        return the event.
+        """
         _, prior_summary = self._create_existing_event_data_records(
             subscription_data['id'], subscription_status=prior_status,
         )
@@ -1156,6 +1159,7 @@ class TestStripeEventHandler(TestCase):
         event = self._create_mock_stripe_event('customer.subscription.updated', subscription_data)
         with override_waffle_switch(SSP_PAID_RENEWAL, switch_on):
             StripeEventHandler.dispatch(event)
+        return event
 
     @ddt.data(*PAID_TERM_EMAIL_CASES)
     @ddt.unpack
@@ -1171,11 +1175,15 @@ class TestStripeEventHandler(TestCase):
         cancel_at = TRIAL_END + ONE_YEAR * (2 if renewed else 1)
         subscription_data = self._paid_subscription_data('sub_test_term_cancel', renewed, cancel_at=cancel_at)
 
-        self._dispatch_paid_subscription_update(StripeSubscriptionStatus.ACTIVE, None, subscription_data, switch_on)
+        event = self._dispatch_paid_subscription_update(
+            StripeSubscriptionStatus.ACTIVE, None, subscription_data, switch_on,
+        )
 
         if renewal_email:
+            # The event's time is when the admin canceled.
             mock_renewal_email.delay.assert_called_once_with(
                 checkout_intent_id=self.checkout_intent.id, stripe_subscription_id='sub_test_term_cancel',
+                canceled_at_timestamp=event.created,
             )
             mock_paid_email.delay.assert_not_called()
         else:
@@ -1197,13 +1205,15 @@ class TestStripeEventHandler(TestCase):
         """
         subscription_data = self._paid_subscription_data('sub_test_term_reinstate', renewed)
 
-        self._dispatch_paid_subscription_update(
+        event = self._dispatch_paid_subscription_update(
             StripeSubscriptionStatus.ACTIVE, timezone.now() + timedelta(days=30), subscription_data, switch_on,
         )
 
         if renewal_email:
+            # The event's time is when the admin reinstated.
             mock_renewal_email.delay.assert_called_once_with(
                 checkout_intent_id=self.checkout_intent.id, stripe_subscription_id='sub_test_term_reinstate',
+                reinstated_at_timestamp=event.created,
             )
             mock_paid_email.delay.assert_not_called()
         else:
@@ -1242,17 +1252,17 @@ class TestStripeEventHandler(TestCase):
     @ddt.data(
         {'transition': 'cancel', 'cancel_was_scheduled': False,
          'overrides': {'cancel_at': TRIAL_END + 2 * ONE_YEAR},
-         'task': 'send_renewal_cancellation_confirmation_email_task'},
+         'task': 'send_renewal_cancellation_confirmation_email_task', 'event_time_kwarg': 'canceled_at_timestamp'},
         {'transition': 'reinstate', 'cancel_was_scheduled': True, 'overrides': {},
-         'task': 'send_renewal_reinstatement_email_task'},
+         'task': 'send_renewal_reinstatement_email_task', 'event_time_kwarg': 'reinstated_at_timestamp'},
         {'transition': 'past_due', 'cancel_was_scheduled': False,
          'overrides': {'status': StripeSubscriptionStatus.PAST_DUE},
-         'task': 'send_renewal_failed_payment_email_task'},
+         'task': 'send_renewal_failed_payment_email_task', 'event_time_kwarg': None},
     )
     @ddt.unpack
     @mock.patch(f'{HANDLERS_MODULE}.cancel_all_future_plans')
     def test_renewal_term_email_is_queued_once_when_stripe_redelivers_the_event(
-        self, _mock_cancel, transition, cancel_was_scheduled, overrides, task,
+        self, _mock_cancel, transition, cancel_was_scheduled, overrides, task, event_time_kwarg,
     ):
         """
         Stripe delivering an event we already handled again (e.g. after our response was lost) doesn't queue a
@@ -1273,8 +1283,9 @@ class TestStripeEventHandler(TestCase):
             StripeEventHandler.dispatch(event)
             StripeEventHandler.dispatch(event)
 
+        event_time = {event_time_kwarg: event.created} if event_time_kwarg else {}
         mock_task.delay.assert_called_once_with(
-            checkout_intent_id=self.checkout_intent.id, stripe_subscription_id=subscription_data['id'],
+            checkout_intent_id=self.checkout_intent.id, stripe_subscription_id=subscription_data['id'], **event_time,
         )
 
     @ddt.data(

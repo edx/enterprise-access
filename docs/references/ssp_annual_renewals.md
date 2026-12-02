@@ -114,10 +114,14 @@ answer doesn't depend on which earlier events we received: the first paid term s
 
 The trial's emails and the first paid year's receipt and "trial ended, subscription started" email don't change.
 
-- **Cancellation confirmation:** `period_end_date` (Stripe's `cancel_at`, else the period end), `license_count`.
-- **Reinstatement:** `renewal_date`, `new_term_end_date`, `license_count`, `renewal_amount` (Stripe's invoice
-  preview) and `payment_method`, as the 40-day and 72-hour reminders compute them, plus `price_per_license` (the
-  preview's term line, less its discounts).
+- **Cancellation confirmation:** `cancellation_date` (the Stripe event's `created`), `period_end_date` (Stripe's
+  `cancel_at`, else the period end), `license_count`, `renewal_amount` (the renewal that won't be charged: licenses x
+  the subscription item's Price `unit_amount`, before coupons and tax; left out for a Price without one). For a
+  subscription with a coupon it is more than the reinstatement email's `renewal_amount`, which is Stripe's invoice
+  preview after the coupon.
+- **Reinstatement:** `reinstatement_date` (the Stripe event's `created`), `renewal_date`, `new_term_end_date`,
+  `license_count`, `renewal_amount` (Stripe's invoice preview) and `payment_method`, as the 40-day and 72-hour
+  reminders compute them, plus `price_per_license` (the preview's term line, less its discounts).
 - **Failed payment:** `renewal_date`, `grace_end_date` (renewal date + `ANNUAL_RENEWAL_GRACE_PERIOD`, the date year 1
   is kept active to), `new_term_end_date`, `license_count`, `amount_due` and `invoice_url` (the unpaid invoice),
   `payment_method` (the card or bank account Stripe charges). Sent once, on the status change to `past_due`; Stripe's retries during
@@ -125,12 +129,20 @@ The trial's emails and the first paid year's receipt and "trial ended, subscript
   mid-term change in a renewed term), there is no grace week, so the task queues the billing error email instead.
 - **Receipt:** `renewal_date` and `new_term_end_date` (the invoice's term line, so a renewal paid late in the grace
   week keeps the original dates), `payment_date` (the invoice's `paid_at`), `license_count`, `amount_paid`,
-  `price_per_license`, `invoice_number`, `invoice_url`.
+  `price_per_license`, `payment_method`, `invoice_number`, `invoice_url` (the hosted invoice page) and
+  `invoice_pdf_url` (Stripe's `invoice_pdf`). `payment_method` is the one that paid the invoice, not the
+  subscription's default (a grace-week payment on the hosted invoice page can use another card). Our Stripe API version
+  has no `Invoice.payment_intent`, so the task reads it from the invoice's paid `InvoicePayment`. It is left out when
+  no PaymentIntent paid the invoice (e.g. it was paid from the customer's credit balance), or when Stripe refuses the
+  lookup with an error the task doesn't retry (`InvalidRequestError`, `PermissionError`), so the receipt still goes.
 
 All four also send `billing_url` (the admin portal's Billing tab) and the common `product_type`,
-`product_type_display`, `academy_name` and `organization`. The cancellation, reinstatement and failed payment tasks
-read the subscription from Stripe again, uncached, and send nothing if the change no longer holds (reinstated,
-canceled again, or paid). They retry transient Stripe errors.
+`product_type_display`, `academy_name` and `organization`. A property with no value is left out rather than sent
+empty, so each template needs a fallback (or an `{% if %}`) for `payment_method`, `academy_name` (Teams has none) and
+`renewal_amount`. The templates must use these property names, not the Jira copy's placeholder names (e.g.
+`period_end_date` for `access_end_date`, `amount_due`/`amount_paid` for `renewal_amount`). The cancellation,
+reinstatement and failed payment tasks read the subscription from Stripe again, uncached, and send nothing if the
+change no longer holds (reinstated, canceled again, or paid). All four retry transient Stripe errors.
 
 All four are queued at most once per Stripe event (`_queue_email_once_per_event`): Stripe can deliver an event we
 already handled again, e.g. when our response is lost, and the cancel, reinstate and `past_due` emails are decided
@@ -239,6 +251,11 @@ problem and does fail, so it keeps alerting.
   Price ID under `pricing.price_details.price`. To read the `ssp_product_slug` metadata, the Price is
   fetched with `stripe.Price.retrieve`. A Price without that metadata is matched to an `SspProduct` by
   `stripe_price_lookup_key`.
+- **Invoices have no `payment_intent` or `charge`.** Since the same API version, an invoice's payments are
+  `InvoicePayment` objects, and `payments` is not in the webhook payload. To find what paid an invoice, list them
+  (`stripe.InvoicePayment.list(invoice=..., status='paid', expand=['data.payment.payment_intent'])`), as
+  `send_renewal_receipt_email_task` does. Code that still reads `invoice['payment_intent']` (e.g. the first paid
+  year's `send_payment_receipt_email`) gets None and falls back.
 - **License Manager builds year 2 from year 1.** When `renewed_subscription_plan` is null, processing
   copies year 1's `product_id`, `enterprise_catalog_uuid` (so the same catalog query and academy
   association) and `is_active`. The renewal create API has no product field; unknown fields are dropped
