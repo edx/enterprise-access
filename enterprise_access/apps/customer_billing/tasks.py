@@ -635,11 +635,56 @@ def _get_renewal_payment_method_display(subscription):
         payment_method = get_stripe_payment_method(payment_method_id)
     except stripe.InvalidRequestError as exc:
         logger.warning(
-            'Renewal reminder for Stripe subscription %s sent without its payment method %s: %s',
+            'Renewal email for Stripe subscription %s sent without its payment method %s: %s',
             subscription.get('id'), payment_method_id, exc,
         )
         return None
     return _format_payment_method(payment_method)
+
+
+def _get_renewing_subscription(stripe_subscription_id, email_description):
+    """
+    Read a paid subscription from Stripe for an email about its next renewal, and return it with its first item.
+    ``(None, None)``, after logging why, if it won't renew: it is no longer active, it is scheduled to cancel, or it
+    has no current period.
+
+    Not ``get_stripe_subscription``: its 60-second cache could hide a cancellation made just before the task ran.
+    """
+    subscription = stripe.Subscription.retrieve(stripe_subscription_id).to_dict()
+    status = subscription.get('status')
+    cancel_at, cancel_at_period_end = subscription.get('cancel_at'), subscription.get('cancel_at_period_end')
+    if status != StripeSubscriptionStatus.ACTIVE or cancel_at or cancel_at_period_end:
+        logger.info(
+            '%s not sent: Stripe subscription %s will not renew (status=%s, cancel_at=%s, cancel_at_period_end=%s)',
+            email_description, stripe_subscription_id, status, cancel_at, cancel_at_period_end,
+        )
+        return None, None
+
+    first_item = get_subscription_first_item(subscription)
+    if not first_item or not first_item.get('current_period_end'):
+        logger.error(
+            '%s not sent: Stripe subscription %s has no current period', email_description, stripe_subscription_id,
+        )
+        return None, None
+    return subscription, first_item
+
+
+def _next_renewal_properties(subscription, first_item, upcoming_invoice):
+    """
+    The trigger properties of an email about a subscription's next renewal: its date, the term it starts, the
+    licenses, what Stripe will charge (``upcoming_invoice``, Stripe's preview of the renewal invoice: licenses x
+    price, less any coupon, plus pending invoice items) and the payment method it will be charged to.
+    """
+    renewal_date = datetime_from_timestamp(first_item['current_period_end'])
+    return {
+        'renewal_date': format_datetime_obj(renewal_date, output_pattern=BRAZE_DATE_FORMAT_2),
+        'new_term_end_date': format_datetime_obj(
+            renewal_date + relativedelta(years=1), output_pattern=BRAZE_DATE_FORMAT_2,
+        ),
+        'license_count': first_item.get('quantity'),
+        'renewal_amount': format_cents_for_user_display(upcoming_invoice['amount_due']),
+        'payment_method': _get_renewal_payment_method_display(subscription),
+    }
 
 
 # autoretry_for replaces the base class's list, so its errors are listed again. Transient Stripe errors are retried
@@ -661,48 +706,27 @@ def send_renewal_reminder_email_task(
         email_type (str): The reminder to send, a key of ``RENEWAL_REMINDER_LEAD_TIMES``.
         expected_period_end (int): Unix timestamp of the term end the command selected the subscription by.
     """
-    # Not get_stripe_subscription: its 60-second cache could hide a cancellation made just before this ran.
-    subscription = stripe.Subscription.retrieve(stripe_subscription_id).to_dict()
-    status = subscription.get('status')
-    cancel_at, cancel_at_period_end = subscription.get('cancel_at'), subscription.get('cancel_at_period_end')
-    if status != StripeSubscriptionStatus.ACTIVE or cancel_at or cancel_at_period_end:
-        logger.info(
-            'Renewal reminder email %s not sent: Stripe subscription %s will not renew '
-            '(status=%s, cancel_at=%s, cancel_at_period_end=%s)',
-            email_type, stripe_subscription_id, status, cancel_at, cancel_at_period_end,
-        )
+    subscription, first_item = _get_renewing_subscription(
+        stripe_subscription_id, f'Renewal reminder email {email_type}',
+    )
+    if not subscription:
         return
-
-    items = (subscription.get('items') or {}).get('data') or []
-    first_item = items[0] if items else None
-    if not first_item or not first_item.get('current_period_end'):
-        logger.error(
-            'Renewal reminder email %s not sent: Stripe subscription %s has no current period',
-            email_type, stripe_subscription_id,
-        )
-        return
-    renewal_date = datetime_from_timestamp(first_item['current_period_end'])
     # The command selected by the period end on the subscription's latest StripeEventSummary, which a missed webhook
     # leaves stale. If Stripe's differs, the reminder's lead time doesn't hold and its renewal date would be wrong.
     if first_item['current_period_end'] != expected_period_end:
         logger.warning(
             'Renewal reminder email %s not sent: Stripe subscription %s renews on %s, not on %s as selected',
-            email_type, stripe_subscription_id, renewal_date, datetime_from_timestamp(expected_period_end),
+            email_type, stripe_subscription_id, datetime_from_timestamp(first_item['current_period_end']),
+            datetime_from_timestamp(expected_period_end),
         )
         return
-    # What Stripe will charge at renewal: licenses x price, less any coupon, plus pending invoice items.
-    upcoming_invoice = get_upcoming_invoice(subscription['customer'], stripe_subscription_id)
     _send_paid_lifecycle_campaign(
         checkout_intent_id,
         email_type,
         f'{email_type.replace("_", " ")} email',
-        renewal_date=format_datetime_obj(renewal_date, output_pattern=BRAZE_DATE_FORMAT_2),
-        new_term_end_date=format_datetime_obj(
-            renewal_date + relativedelta(years=1), output_pattern=BRAZE_DATE_FORMAT_2,
+        **_next_renewal_properties(
+            subscription, first_item, get_upcoming_invoice(subscription['customer'], stripe_subscription_id),
         ),
-        license_count=first_item.get('quantity'),
-        renewal_amount=format_cents_for_user_display(upcoming_invoice.amount_due),
-        payment_method=_get_renewal_payment_method_display(subscription),
     )
 
 
@@ -784,40 +808,17 @@ def send_renewal_reinstatement_email_task(
         stripe_subscription_id (str): ID of the reinstated Stripe subscription
         reinstated_at_timestamp (int): Unix timestamp of the Stripe event that reversed the cancellation.
     """
-    # Not get_stripe_subscription: its 60-second cache could hide a cancellation made just before this ran.
-    subscription = stripe.Subscription.retrieve(stripe_subscription_id).to_dict()
-    status = subscription.get('status')
-    canceling = subscription.get('cancel_at') or subscription.get('cancel_at_period_end')
-    if status != StripeSubscriptionStatus.ACTIVE or canceling:
-        logger.info(
-            'Renewal reinstatement email not sent: Stripe subscription %s will not renew (status=%s)',
-            stripe_subscription_id, status,
-        )
+    subscription, first_item = _get_renewing_subscription(stripe_subscription_id, 'Renewal reinstatement email')
+    if not subscription:
         return
-
-    first_item = get_subscription_first_item(subscription)
-    if not first_item or not first_item.get('current_period_end'):
-        logger.error(
-            'Renewal reinstatement email not sent: Stripe subscription %s has no current period',
-            stripe_subscription_id,
-        )
-        return
-    renewal_date = datetime_from_timestamp(first_item['current_period_end'])
-    # What Stripe will charge at renewal: licenses x price, less any coupon, plus pending invoice items.
     upcoming_invoice = get_upcoming_invoice(subscription['customer'], stripe_subscription_id).to_dict()
     _send_paid_lifecycle_campaign(
         checkout_intent_id,
         'renewal_reinstatement',
         'renewal reinstatement email',
         reinstatement_date=_format_braze_date(reinstated_at_timestamp),
-        renewal_date=format_datetime_obj(renewal_date, output_pattern=BRAZE_DATE_FORMAT_2),
-        new_term_end_date=format_datetime_obj(
-            renewal_date + relativedelta(years=1), output_pattern=BRAZE_DATE_FORMAT_2,
-        ),
-        license_count=first_item.get('quantity'),
-        renewal_amount=format_cents_for_user_display(upcoming_invoice['amount_due']),
         price_per_license=_format_price_per_license(upcoming_invoice),
-        payment_method=_get_renewal_payment_method_display(subscription),
+        **_next_renewal_properties(subscription, first_item, upcoming_invoice),
     )
 
 

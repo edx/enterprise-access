@@ -415,6 +415,15 @@ def _try_enable_pending_updates(stripe_subscription_id):
         logger.error('Failed to enable pending updates for subscription %s: %s', stripe_subscription_id, e)
 
 
+def _event_already_handled(event: stripe.Event) -> bool:
+    """
+    Whether this Stripe event was already handled, i.e. this delivery repeats one that succeeded (e.g. when our
+    response was lost). A delivery whose handler failed is not marked handled, so its retry is not a repeat
+    (architecture pattern #27).
+    """
+    return StripeEventData.objects.filter(event_id=event.id, handled_at__isnull=False).exists()
+
+
 def _queue_checkout_segment_event(event, event_name, checkout_intent, subscription_id, **task_kwargs):
     """
     Queue a server-side checkout Segment event, if FEATURE_SSP_CHECKOUT_SEGMENT_EVENTS_V2 is on.
@@ -427,7 +436,7 @@ def _queue_checkout_segment_event(event, event_name, checkout_intent, subscripti
     """
     if not settings.FEATURE_SSP_CHECKOUT_SEGMENT_EVENTS_V2:
         return
-    if StripeEventData.objects.filter(event_id=event.id, handled_at__isnull=False).exists():
+    if _event_already_handled(event):
         logger.info('Stripe event %s was already handled; not queuing Segment event %s again', event.id, event_name)
         return
     send_checkout_segment_event_task.delay(event_name, checkout_intent.id, subscription_id, **task_kwargs)
@@ -751,7 +760,7 @@ def _queue_email_once_per_event(event: stripe.Event, task, **task_kwargs) -> Non
     A delivery whose handler failed is not marked handled, so its retry still queues the email; queue it as late
     as the handler allows (architecture pattern #27). Used for the renewal campaigns of a renewed term.
     """
-    if StripeEventData.objects.filter(event_id=event.id, handled_at__isnull=False).exists():
+    if _event_already_handled(event):
         logger.info('Stripe event %s was already handled; not queuing %s again', event.id, task.name)
         return
     task.delay(**task_kwargs)

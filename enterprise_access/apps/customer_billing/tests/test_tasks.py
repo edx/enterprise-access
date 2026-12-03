@@ -1055,6 +1055,18 @@ class TestSendRenewalTermEmailTasks(TestCase):
         self.send_message.assert_not_called()
         self.mock_billing_error.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
 
+    def test_failed_payment_without_a_renewal_date_sends_the_billing_error_email(self):
+        """
+        A failed renewal invoice on a subscription with no current period has no renewal date to count the grace
+        week from, so the billing error email is queued rather than a renewal email with no dates.
+        """
+        self.mock_get_subscription.return_value = self._past_due_subscription(items={'data': []})
+
+        send_renewal_failed_payment_email_task(self.checkout_intent.id, 'sub_test')
+
+        self.send_message.assert_not_called()
+        self.mock_billing_error.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
+
     RENEWAL_INVOICE = {
         'id': 'in_renewal', 'number': 'TEST-0002', 'amount_paid': 1085000,
         'hosted_invoice_url': 'https://invoice.stripe.com/i/renewal',

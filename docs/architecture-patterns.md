@@ -243,7 +243,8 @@ days, so a handler needs no outbox of its own to survive a broker outage: let `.
 
 Every redelivery runs the handler again, so for a task that must run once per Stripe event:
 
-- skip queuing it when the event's `StripeEventData.handled_at` is set (`_queue_checkout_segment_event`);
+- skip queuing it when the event's `StripeEventData.handled_at` is set: check `_event_already_handled(event)`, as
+  `_queue_checkout_segment_event` and `_queue_email_once_per_event` do, rather than repeating the query;
 - queue it as the handler's **last** step, after any work that can raise (license-manager calls, a missing renewal
   raised on purpose to make Stripe retry). A handler that keeps failing is never marked handled, so a task queued
   before that work would be queued on every redelivery, for longer than e.g. Segment de-duplicates a `messageId`.
@@ -284,10 +285,10 @@ copy can be stale, and the task runs later.
 
 The `@stripe_cache()` getters (`get_stripe_subscription`, `get_upcoming_invoice`, ...) return a copy up to 60s
 (`DEFAULT_STRIPE_CACHE_TIMEOUT`) old, so for a check like "is this still active?" call `stripe.<Resource>.retrieve`
-directly (see the cancel endpoint and `send_renewal_reminder_email_task`). The key holds every argument
-(`stripe_<function>_<first>:<rest>`), so each of a customer's subscriptions gets its own upcoming invoice; a
-one-argument key stays `stripe_<function>_<id>`, which the billing views rebuild to drop a cached customer. In tests,
-patch the getter, or patch the `stripe.<Resource>` call to return a real object built with
+directly (see the cancel endpoint and `_get_renewing_subscription` in `customer_billing/tasks.py`). The key holds
+every argument (`stripe_<function>_<first>:<rest>`), so each of a customer's subscriptions gets its own upcoming
+invoice; a one-argument key stays `stripe_<function>_<id>`, which the billing views rebuild to drop a cached customer.
+In tests, patch the getter, or patch the `stripe.<Resource>` call to return a real object built with
 `stripe.<Resource>.construct_from(data, stripe.api_key)`, not a plain dict. A dict has `.get` where a `StripeObject`
 doesn't, so it hides that bug, and it has no `.to_dict()`. Clear `TieredCache` before and after.
 
