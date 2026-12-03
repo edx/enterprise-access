@@ -186,7 +186,7 @@ When a customer schedules cancellation (e.g., via Stripe billing portal), Stripe
 
 On cancellation scheduling:
 
-* ``SelfServiceSubscriptionRenewal`` records are updated with ``subscription_cancel_at`` timestamp
+* The ``SelfServiceSubscriptionRenewal`` records of that Stripe subscription are updated with ``subscription_cancel_at`` timestamp
 * **Note:** License Manager subscription plans are NOT modified at this point - the subscription
   remains active until the actual cancellation date
 
@@ -202,9 +202,33 @@ When a customer reverses a scheduled cancellation (removes the ``cancel_at`` dat
 
 On reinstatement:
 
-* ``SelfServiceSubscriptionRenewal`` records are updated: ``is_canceled=False``, ``subscription_cancel_at=None``
+* The ``SelfServiceSubscriptionRenewal`` records of that Stripe subscription are updated: ``is_canceled=False``,
+  ``subscription_cancel_at=None``
 * **Note:** Because License Manager plans were never modified during cancellation scheduling,
   no License Manager changes are needed on reinstatement
+* The admin portal reads the cleared ``subscription_cancel_at`` as ``canceled_date`` (Subscription card status back to
+  Active), and the Billing tab reads ``cancel_at_period_end=False`` from the newest subscription summary
+* Paid Teams and Essentials subscriptions renew as usual at the period end (see
+  ``docs/references/ssp_annual_renewals.md``); for Essentials, onto the same academy, because the renewal product
+  comes from the subscription's Stripe Price
+* An older ``customer.subscription.updated`` delivered after a newer updated or deleted event for the same
+  subscription is ignored (``_is_superseded_subscription_event()``): it doesn't change the renewals' cancellation
+  state, send a cancellation or reinstatement email, or handle a status change. So a late "cancellation scheduled"
+  event can't undo a reinstatement or tell the admin the subscription is being canceled. Likewise, a
+  ``customer.subscription.created`` handled after such an event (a retry or a Dashboard replay) doesn't reset the
+  renewals' cancellation state; the rest of its handler still runs
+* Because a newer event wins, every ``customer.subscription.updated`` for a subscription that still exists
+  (``active``, ``trialing``, ``past_due``, ``unpaid`` or ``paused``) syncs the renewals' ``subscription_cancel_at``
+  from its own ``cancel_at``. A ``past_due`` update delivered before the earlier reinstatement clears the old cancel
+  date itself, since the reinstatement is then ignored
+* An update is compared with the subscription's last *successfully handled* event, not the last one received. A
+  failed event's summary is saved before its handler runs, and its retry is ignored once a newer event has
+  arrived, so the newer event does the status-change work (e.g. ``past_due`` handling) the failed one didn't. An
+  ignored (superseded) event isn't marked handled, so it's never the one compared with. A subscription whose events
+  all predate ``handled_at`` (migration 0021, not backfilled) is compared with its last received event instead
+* A checkout intent can have more than one Stripe subscription (e.g. a new one after an earlier one ended). The
+  created, updated and deleted handlers only change the renewals of the event's own subscription, and an update is
+  compared with that subscription's previous event only, so an ended subscription's state can't leak into a new one
 
 *Braze Emails:*
 
@@ -229,9 +253,13 @@ On subscription deletion:
   failed mid-term invoice, every renewed plan is deactivated, as with the switch off. The same safe default applies
   when EA has no earlier subscription event for it (unknown last status) or the payload has no subscription items
   (unknown current period). Without ``ended_at``, the deletion time is when the webhook is processed.
-* ``SelfServiceSubscriptionRenewal`` records are updated: ``is_canceled=True``, ``subscription_cancel_at=None``
-  (switch off). With the ``ssp_paid_renewal`` switch on, a subscription that was paid up (as defined above) keeps a
-  cancel date instead: Stripe's ``ended_at`` for a deletion at the period end, or the period end for an early deletion (below).
+* The ``SelfServiceSubscriptionRenewal`` records of that Stripe subscription are updated: ``is_canceled=True``, and
+  ``subscription_cancel_at`` is set to when paid access ends (``_get_cancel_date_after_deletion()``):
+
+  * With the ``ssp_paid_renewal`` switch on and the subscription paid up (as defined above): the current period end
+    for an early deletion (below), otherwise the deletion time (Stripe's ``ended_at``).
+  * Otherwise (switch off, a trial, or not paid up): ``None``.
+
   The admin portal card reads it as ``canceled_date`` and shows the expired paid plan as *Canceled*; clearing it
   would show *Ended*, as if the plan had never been cancelled.
 * Cancellation reason/feedback is tracked to Segment analytics

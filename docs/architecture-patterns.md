@@ -291,6 +291,39 @@ patch the getter, or patch the `stripe.<Resource>` call to return a real object 
 `stripe.<Resource>.construct_from(data, stripe.api_key)`, not a plain dict. A dict has `.get` where a `StripeObject`
 doesn't, so it hides that bug, and it has no `.to_dict()`. Clear `TieredCache` before and after.
 
+### 31. Stripe webhook handlers: don't let an older event overwrite state a newer one set
+
+Stripe doesn't deliver events in order, and redelivers failed ones for days, so a handler can see an older event
+after a newer one for the same object. A handler that copies a field from the payload into our own rows (e.g. the
+renewals' `subscription_cancel_at`) must first check that no later event for the object has been received:
+compare `event.created` with `StripeEventSummary.stripe_event_created_at` for the same `stripe_subscription_id`
+(`_is_superseded_subscription_event()`). Use a strict `>`: the event's own summary is saved before the handler
+runs, so `>=` would make every event supersede itself. Count only event types that carry the state you copy
+(`customer.subscription.updated`/`deleted`, not `invoice.*`). Skip the handler's other side effects for such an
+event too, not just the copy: emails decided by comparing with `checkout_intent.previous_summary(event)` compare
+with the summary before the *older* event, so a late "cancellation scheduled" would still email the admin after a
+reinstatement. Reads that pick the newest summary by `stripe_event_created_at` are already order-safe.
+`event.created` has one-second resolution, so two events in the same second aren't ordered.
+
+Since a late event is dropped, the newest event must carry the full state itself. Copy the state from every event
+that has it, not only from the statuses where it usually changes (e.g. sync `cancel_at` for `past_due` too, or a
+reinstatement delivered after a `past_due` update is lost). And compare with the last event whose handler
+*succeeded* (`_last_applied_subscription_summary()`): there's no transaction around a webhook, so a failed event's
+summary is saved, and once its retry is dropped as superseded, the next event has to do the work it didn't. Two
+caveats. `handled_at` was added in migration 0021 without a backfill, so older events are all NULL: when an object
+has no handled event, fall back to its last received one, or its first event after the change finds no previous
+state at all. And an event the handler ignores has never been applied, so it must not be marked handled: raise
+`StripeEventIgnored`, which the `on_stripe_event` wrapper catches (the webhook still returns 200).
+
+Known gap: the check and the write aren't locked. If two workers handle an older and a newer event for the same
+subscription at the same moment, the older one can pass the check before the newer one's summary is saved. It's
+rare (Stripe would have to deliver both at once). Closing it fully needs a `select_for_update` on the checkout
+intent inside a transaction around the check and the write; webhooks don't run in a transaction today.
+
+Scope every read and write to the event's Stripe subscription, not the whole checkout intent: a checkout intent can
+have several subscriptions (e.g. a new one after an earlier one ended). Filter renewals with
+`stripe_subscription_id=...`, and pass `stripe_subscription_id=` to `previous_summary()`.
+
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator
 - Use separate serializers for request/response

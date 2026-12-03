@@ -234,16 +234,20 @@ class TestStripeEventHandler(TestCase):
         event_type='customer.subscription.created',
         subscription_status=StripeSubscriptionStatus.TRIALING,
         stripe_object_type='subscription',
+        unhandled=False,
+        minutes_ago=60,
+        summary_cancel_at=None,
         **extra_object_data,
     ):
         """
         Helper to create a test StripeEventData/Summary corresponding to a past
-        event of a given type
+        event of a given type. The event counts as handled unless ``unhandled`` (its handler failed).
         """
-        earlier_time = timezone.now() - timedelta(hours=1)
+        earlier_time = timezone.now() - timedelta(minutes=minutes_ago)
         event_data = StripeEventDataFactory(
             checkout_intent=self.checkout_intent,
             event_type=event_type,
+            handled_at=None if unhandled else earlier_time,
         )
         object_data = event_data.data['data']['object']
         object_data['status'] = subscription_status
@@ -258,8 +262,29 @@ class TestStripeEventHandler(TestCase):
         summary_record.stripe_event_created_at = earlier_time
         summary_record.stripe_subscription_id = stripe_subscription_id
         summary_record.stripe_object_type = stripe_object_type
+        if summary_cancel_at:
+            summary_record.subscription_cancel_at = summary_cancel_at
         summary_record.save()
         return event_data, summary_record
+
+    def _dispatch_subscription_event(
+        self, subscription_id, status=StripeSubscriptionStatus.ACTIVE, cancel_at=None, minutes_ago=None,
+        event_type='customer.subscription.updated', **event_attrs,
+    ):
+        """Dispatch a subscription event for this checkout intent, ``minutes_ago`` old if given, and return it."""
+        subscription_data = {
+            'id': subscription_id,
+            'object': 'subscription',
+            'status': status,
+            'metadata': self._create_mock_stripe_subscription(self.checkout_intent),
+        }
+        if cancel_at:
+            subscription_data['cancel_at'] = cancel_at
+        if minutes_ago is not None:
+            event_attrs['created'] = int((timezone.now() - timedelta(minutes=minutes_ago)).timestamp())
+        event = self._create_mock_stripe_event(event_type, subscription_data, **event_attrs)
+        StripeEventHandler.dispatch(event)
+        return event
 
     def test_dispatch_unknown_event_type(self):
         """Test that dispatching an unknown event type doesn't raise."""
@@ -947,7 +972,8 @@ class TestStripeEventHandler(TestCase):
             "customer.subscription.updated", subscription_data
         )
 
-        StripeEventHandler.dispatch(mock_event)
+        with self.assertLogs(HANDLERS_MODULE, level='INFO') as logs:
+            StripeEventHandler.dispatch(mock_event)
 
         # Paid subscriptions get the paid reinstatement email, not the trial one.
         mock_paid_email_task.delay.assert_called_once()
@@ -955,6 +981,12 @@ class TestStripeEventHandler(TestCase):
             mock_paid_email_task.delay.call_args.kwargs.get('checkout_intent_id'), self.checkout_intent.id,
         )
         mock_trial_email_task.delay.assert_not_called()
+        # The reinstatement writes one structured audit line.
+        audit_lines = [line for line in logs.output if 'outcome=reinstated' in line]
+        self.assertEqual(len(audit_lines), 1)
+        self.assertIn(f'checkout_intent_uuid={self.checkout_intent.uuid}', audit_lines[0])
+        self.assertIn(f'stripe_subscription_id={subscription_id}', audit_lines[0])
+        self.assertIn(f'event_id={mock_event.id}', audit_lines[0])
 
     @mock.patch(
         "enterprise_access.apps.customer_billing.stripe_event_handlers.send_trial_reinstatement_email_task"
@@ -1206,6 +1238,8 @@ class TestStripeEventHandler(TestCase):
         # Paid up, deleted before the period end (e.g. an immediate cancel in the Stripe Dashboard): access, the
         # portal's cancel date and the emails all run to the period end.
         {'keeps_current_plan': True, 'cancel_at': 'period_end', 'email_at': 'period_end'},
+        # Same, but the last event predates handled_at (migration 0021), so it was never marked handled.
+        {'prior_handled': False, 'keeps_current_plan': True, 'cancel_at': 'period_end', 'email_at': 'period_end'},
         # Same, but the webhook arrives after the period end: still early, compared with Stripe's ended_at.
         {
             'ended_at': -timedelta(days=10), 'period_end': -timedelta(days=5),
@@ -1271,6 +1305,7 @@ class TestStripeEventHandler(TestCase):
         keeps_current_plan, cancel_at, email_at,
         switch_on=True,
         prior_status=StripeSubscriptionStatus.ACTIVE,
+        prior_handled=True,
         in_grace_period=False,
         reason='cancellation_requested',
         ended_at=timedelta(0),
@@ -1302,7 +1337,9 @@ class TestStripeEventHandler(TestCase):
             effective_date=period_start_at + renewal_effective_date,
             subscription_cancel_at=now,
         )
-        self._create_existing_event_data_records(subscription_id, subscription_status=prior_status)
+        self._create_existing_event_data_records(
+            subscription_id, subscription_status=prior_status, unhandled=not prior_handled,
+        )
         self.checkout_intent.enterprise_uuid = uuid.uuid4()
         self.checkout_intent.in_renewal_grace_period = in_grace_period
         self.checkout_intent.save(update_fields=['enterprise_uuid', 'in_renewal_grace_period'])
@@ -1331,8 +1368,13 @@ class TestStripeEventHandler(TestCase):
             self.checkout_intent, **({'include_processed': False} if keeps_current_plan else {}),
         )
         renewal.refresh_from_db()
-        self.assertTrue(renewal.is_canceled)
-        self.assertEqual(renewal.subscription_cancel_at, expected_dates[cancel_at])
+        if renewal_on_other_subscription:
+            # The deletion only updates the deleted subscription's renewals.
+            self.assertFalse(renewal.is_canceled)
+            self.assertEqual(renewal.subscription_cancel_at, now)
+        else:
+            self.assertTrue(renewal.is_canceled)
+            self.assertEqual(renewal.subscription_cancel_at, expected_dates[cancel_at])
         self.checkout_intent.refresh_from_db()
         self.assertFalse(self.checkout_intent.in_renewal_grace_period)
         self.assertEqual(
@@ -1490,6 +1532,10 @@ class TestStripeEventHandler(TestCase):
             is_canceled=False,
             subscription_cancel_at=timezone.now() + timedelta(days=30),
         )
+        # Another subscription on the same checkout intent isn't the one that ended.
+        other_renewal = SelfServiceSubscriptionRenewalFactory(
+            checkout_intent=self.checkout_intent, stripe_subscription_id='sub_test_other', is_canceled=False,
+        )
 
         self._create_existing_event_data_records(
             'sub_test_deleted_marks_renewal',
@@ -1516,6 +1562,8 @@ class TestStripeEventHandler(TestCase):
         renewal.refresh_from_db()
         self.assertTrue(renewal.is_canceled)
         self.assertIsNone(renewal.subscription_cancel_at)
+        other_renewal.refresh_from_db()
+        self.assertFalse(other_renewal.is_canceled)
         self.checkout_intent.refresh_from_db()
         self.assertFalse(self.checkout_intent.in_renewal_grace_period)
         mock_cancel.assert_called_once_with(self.checkout_intent)
@@ -1541,6 +1589,10 @@ class TestStripeEventHandler(TestCase):
             is_canceled=True,
             subscription_cancel_at=timezone.now() + timedelta(days=30),
         )
+        # An ended subscription on the same checkout intent stays canceled.
+        other_renewal = SelfServiceSubscriptionRenewalFactory(
+            checkout_intent=self.checkout_intent, stripe_subscription_id='sub_test_other', is_canceled=True,
+        )
 
         mock_event = self._create_mock_stripe_event(
             'customer.subscription.updated',
@@ -1556,6 +1608,256 @@ class TestStripeEventHandler(TestCase):
         renewal.refresh_from_db()
         self.assertFalse(renewal.is_canceled)
         self.assertIsNone(renewal.subscription_cancel_at)
+        other_renewal.refresh_from_db()
+        self.assertTrue(other_renewal.is_canceled)
+
+    @ddt.data(
+        # A cancellation scheduled before a reinstatement, delivered after it: no cancellation email.
+        {'newer_event_type': 'customer.subscription.updated', 'stale_cancel_at': 1900000000},
+        # An update from before a deletion, delivered after it: the renewals stay canceled.
+        {'newer_event_type': 'customer.subscription.deleted', 'is_canceled': True},
+        # A reinstatement from before a new cancellation, delivered after it: no reinstatement email.
+        {'newer_event_type': 'customer.subscription.updated', 'cancel_at': 1900000000},
+        # A past_due update from before the subscription recovered, delivered after it: no status change handling.
+        {'newer_event_type': 'customer.subscription.updated', 'stale_status': StripeSubscriptionStatus.PAST_DUE},
+    )
+    @ddt.unpack
+    @mock.patch(f'{HANDLERS_MODULE}._handle_subscription_updated_status_updates')
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_reinstatement_email_task')
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_cancellation_email_task')
+    def test_subscription_updated_older_event_is_ignored(
+        self, mock_cancellation_email, mock_reinstatement_email, mock_status_updates, newer_event_type,
+        is_canceled=False, cancel_at=None, stale_cancel_at=None, stale_status=StripeSubscriptionStatus.ACTIVE,
+    ):
+        """
+        Stripe can deliver an older customer.subscription.updated after a newer event for the same subscription.
+        It's out of date, so the renewals keep the state the newer event set, and it sends no cancellation or
+        reinstatement email and handles no status change.
+        """
+        subscription_id = 'sub_test_out_of_order'
+        cancel_at = datetime_from_timestamp(cancel_at) if cancel_at else None
+        renewal = SelfServiceSubscriptionRenewalFactory(
+            checkout_intent=self.checkout_intent, stripe_subscription_id=subscription_id,
+            is_canceled=is_canceled, subscription_cancel_at=cancel_at,
+        )
+        # The state before the stale event, then the newer event.
+        for event_type, minutes_ago in (('customer.subscription.updated', 20), (newer_event_type, 5)):
+            self._create_existing_event_data_records(
+                subscription_id, event_type=event_type, subscription_status=StripeSubscriptionStatus.ACTIVE,
+                minutes_ago=minutes_ago, summary_cancel_at=cancel_at,
+            )
+
+        self._dispatch_subscription_event(subscription_id, stale_status, cancel_at=stale_cancel_at, minutes_ago=10)
+
+        renewal.refresh_from_db()
+        self.assertEqual(renewal.is_canceled, is_canceled)
+        self.assertEqual(renewal.subscription_cancel_at, cancel_at)
+        mock_cancellation_email.delay.assert_not_called()
+        mock_reinstatement_email.delay.assert_not_called()
+        mock_status_updates.assert_not_called()
+
+    @ddt.data(
+        # A newer event for a different subscription on the same checkout intent.
+        ('sub_test_other', 'customer.subscription.updated', 'subscription'),
+        # A newer invoice event for the same subscription, e.g. the renewal invoice.
+        ('sub_test_current', 'invoice.paid', 'invoice'),
+    )
+    @ddt.unpack
+    def test_subscription_updated_older_event_not_blocked_by_unrelated_newer_event(
+        self, newer_subscription_id, newer_event_type, newer_object_type,
+    ):
+        """Only a newer subscription event for the same subscription makes this subscription's event out of date."""
+        renewal = SelfServiceSubscriptionRenewalFactory(
+            checkout_intent=self.checkout_intent,
+            stripe_subscription_id='sub_test_current',
+            is_canceled=False,
+            subscription_cancel_at=timezone.now() + timedelta(days=30),
+        )
+        self._create_existing_event_data_records(
+            newer_subscription_id, event_type=newer_event_type,
+            subscription_status=StripeSubscriptionStatus.ACTIVE, stripe_object_type=newer_object_type, minutes_ago=0,
+        )
+
+        self._dispatch_subscription_event('sub_test_current', minutes_ago=10)
+
+        renewal.refresh_from_db()
+        self.assertIsNone(renewal.subscription_cancel_at)
+
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_reinstatement_email_task')
+    def test_subscription_updated_compares_with_its_own_subscription_only(self, mock_reinstatement_email):
+        """
+        A subscription's update is compared with that subscription's last event, not with another subscription's on
+        the same checkout intent. An ended subscription that was scheduled to cancel doesn't make a new
+        subscription's first update look like a reinstatement.
+        """
+        self._create_existing_event_data_records(
+            'sub_test_ended', event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.ACTIVE,
+            cancel_at=1700000000, summary_cancel_at=datetime_from_timestamp(1700000000),
+        )
+
+        self._dispatch_subscription_event('sub_test_new')
+
+        mock_reinstatement_email.delay.assert_not_called()
+
+    @ddt.data(StripeSubscriptionStatus.PAST_DUE, StripeSubscriptionStatus.UNPAID, StripeSubscriptionStatus.PAUSED)
+    @mock.patch(f'{HANDLERS_MODULE}._handle_subscription_updated_status_updates')
+    def test_subscription_updated_nonterminal_status_clears_cancel_at_before_late_reinstatement(
+        self, status, _mock_status_updates,
+    ):
+        """
+        A cancelled subscription is reinstated and then goes past_due (or unpaid/paused), and the past_due update
+        is delivered first. The past_due update clears the old cancel date itself, because the reinstatement
+        delivered after it is ignored as superseded.
+        """
+        subscription_id = 'sub_test_reinstated_then_past_due'
+        old_cancel_at = datetime_from_timestamp(1900000000)
+        renewal = SelfServiceSubscriptionRenewalFactory.create(
+            checkout_intent=self.checkout_intent,
+            stripe_subscription_id=subscription_id,
+            is_canceled=False,
+            subscription_cancel_at=old_cancel_at,
+        )
+        self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.ACTIVE, minutes_ago=30, summary_cancel_at=old_cancel_at,
+        )
+
+        self._dispatch_subscription_event(subscription_id, status, minutes_ago=5)
+
+        renewal.refresh_from_db()
+        self.assertFalse(renewal.is_canceled)
+        self.assertIsNone(renewal.subscription_cancel_at)
+
+        # The reinstatement, older than the past_due update, arrives last and is ignored.
+        with self.assertLogs(HANDLERS_MODULE, level='WARNING') as logs:
+            self._dispatch_subscription_event(subscription_id, minutes_ago=10)
+
+        self.assertTrue(any('Ignoring event' in line for line in logs.output))
+        renewal.refresh_from_db()
+        self.assertIsNone(renewal.subscription_cancel_at)
+
+    @mock.patch(f'{HANDLERS_MODULE}._handle_subscription_updated_status_updates')
+    def test_subscription_updated_canceled_status_keeps_cancellation_state(self, _mock_status_updates):
+        """
+        An update for a subscription that no longer exists (status canceled) doesn't sync the cancellation state:
+        it must not mark the deleted subscription's renewals as not canceled or clear their cancel date.
+        """
+        subscription_id = 'sub_test_updated_after_cancel'
+        cancel_at = datetime_from_timestamp(1900000000)
+        renewal = SelfServiceSubscriptionRenewalFactory.create(
+            checkout_intent=self.checkout_intent,
+            stripe_subscription_id=subscription_id,
+            is_canceled=True,
+            subscription_cancel_at=cancel_at,
+        )
+        self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.ACTIVE,
+        )
+
+        self._dispatch_subscription_event(subscription_id, StripeSubscriptionStatus.CANCELED)
+
+        renewal.refresh_from_db()
+        self.assertTrue(renewal.is_canceled)
+        self.assertEqual(renewal.subscription_cancel_at, cancel_at)
+
+    @ddt.data(
+        # Cancellation scheduled: paid cancellation email.
+        {'prior_cancel_at': None, 'cancel_at': 1900000000, 'status': StripeSubscriptionStatus.ACTIVE,
+         'expect': 'cancellation'},
+        # Cancellation reversed: paid reinstatement email.
+        {'prior_cancel_at': 1900000000, 'cancel_at': None, 'status': StripeSubscriptionStatus.ACTIVE,
+         'expect': 'reinstatement'},
+        # Status change, e.g. a failed renewal charge: handled.
+        {'prior_cancel_at': None, 'cancel_at': None, 'status': StripeSubscriptionStatus.PAST_DUE,
+         'expect': 'status_change'},
+    )
+    @ddt.unpack
+    @mock.patch(f'{HANDLERS_MODULE}._handle_subscription_updated_status_updates')
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_reinstatement_email_task')
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_cancellation_email_task')
+    def test_subscription_updated_compares_with_event_from_before_handled_at(
+        self, mock_cancellation_email, mock_reinstatement_email, mock_status_updates,
+        prior_cancel_at, cancel_at, status, expect,
+    ):
+        """
+        Events received before handled_at was added (migration 0021) were never marked handled. When the
+        subscription has no handled event, the update compares with its last received event, as it did before
+        handled_at was used, and still sends the email or handles the status change.
+        """
+        subscription_id = 'sub_test_legacy_history'
+        self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.ACTIVE, unhandled=True,
+            summary_cancel_at=datetime_from_timestamp(prior_cancel_at) if prior_cancel_at else None,
+        )
+
+        self._dispatch_subscription_event(subscription_id, status, cancel_at=cancel_at)
+
+        self.assertEqual(mock_cancellation_email.delay.called, expect == 'cancellation')
+        self.assertEqual(mock_reinstatement_email.delay.called, expect == 'reinstatement')
+        self.assertEqual(mock_status_updates.called, expect == 'status_change')
+
+    @mock.patch(f'{HANDLERS_MODULE}._handle_subscription_updated_status_updates')
+    def test_subscription_updated_ignored_event_is_not_marked_handled(self, mock_status_updates):
+        """
+        An update ignored as superseded isn't marked handled: its state was never applied, so a later update
+        doesn't compare with it. Here the newer past_due update failed, an older past_due update arrives after it
+        and is ignored, and the recovery to active is compared with the last applied state (active), not past_due.
+        """
+        subscription_id = 'sub_test_ignored_not_handled'
+        self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.ACTIVE, minutes_ago=30,
+        )
+        self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.PAST_DUE, unhandled=True, minutes_ago=10,
+        )
+
+        ignored_event = self._dispatch_subscription_event(
+            subscription_id, StripeSubscriptionStatus.PAST_DUE, minutes_ago=20,
+        )
+
+        self.assertIsNone(StripeEventData.objects.get(event_id=ignored_event.id).handled_at)
+
+        self._dispatch_subscription_event(subscription_id, minutes_ago=5)
+
+        mock_status_updates.assert_not_called()
+
+    @mock.patch(f'{HANDLERS_MODULE}.send_billing_error_email_task')
+    @mock.patch(f'{HANDLERS_MODULE}.cancel_all_future_plans')
+    def test_subscription_updated_redoes_failed_past_due_transition(self, mock_cancel, mock_billing_error_email):
+        """
+        The active -> past_due update failed after its summary was saved. A later update compares with the last
+        successfully handled event (active), not the failed one (past_due), so it handles the past_due transition.
+        The failed event's retry is then superseded and skipped, without handling the transition twice.
+        """
+        subscription_id = 'sub_test_failed_past_due'
+        self.checkout_intent.enterprise_uuid = uuid.uuid4()
+        self.checkout_intent.save(update_fields=['enterprise_uuid'])
+        self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.ACTIVE, minutes_ago=30,
+        )
+        failed_event_data, _ = self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.PAST_DUE, unhandled=True, minutes_ago=20,
+        )
+
+        self._dispatch_subscription_event(subscription_id, StripeSubscriptionStatus.PAST_DUE, minutes_ago=5)
+
+        mock_cancel.assert_called_once()
+        mock_billing_error_email.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
+
+        # Stripe retries the failed event.
+        self._dispatch_subscription_event(
+            subscription_id, StripeSubscriptionStatus.PAST_DUE, minutes_ago=20, id=failed_event_data.event_id,
+        )
+
+        mock_cancel.assert_called_once()
+        mock_billing_error_email.delay.assert_called_once()
 
     def test_subscription_updated_sets_subscription_cancel_at(self):
         """subscription_updated with cancel_at should set subscription_cancel_at on the renewal."""
@@ -1696,6 +1998,31 @@ class TestStripeEventHandler(TestCase):
 
         mock_cancel.assert_called_once_with(self.checkout_intent)
         mock_send_trial_ended_email.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
+
+    @mock.patch(f'{HANDLERS_MODULE}.cancel_all_future_plans')
+    @mock.patch(f'{HANDLERS_MODULE}.send_trial_ended_cancellation_email_task')
+    @mock.patch(f'{HANDLERS_MODULE}.send_finalized_cancelation_email_task')
+    def test_subscription_deleted_email_uses_only_its_own_subscription_history(
+        self, mock_send_cancelation_email, mock_send_trial_ended_email, _mock_cancel,
+    ):
+        """
+        The ended email is chosen from the deleted subscription's own previous status, not from a newer summary
+        of another subscription on the same checkout intent.
+        """
+        subscription_id = 'sub_test_own_history_deleted'
+        self._create_existing_event_data_records(subscription_id, subscription_status=StripeSubscriptionStatus.TRIALING)
+        self._create_existing_event_data_records(
+            'sub_test_other_active', subscription_status=StripeSubscriptionStatus.ACTIVE, minutes_ago=30,
+        )
+        self.checkout_intent.enterprise_uuid = uuid.uuid4()
+        self.checkout_intent.save(update_fields=['enterprise_uuid'])
+
+        self._dispatch_subscription_event(
+            subscription_id, StripeSubscriptionStatus.CANCELED, event_type='customer.subscription.deleted',
+        )
+
+        mock_send_trial_ended_email.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
+        mock_send_cancelation_email.delay.assert_not_called()
 
     @ddt.data(
         # Switch off: previous behaviour.
@@ -2954,6 +3281,10 @@ class TestStripeEventHandler(TestCase):
     def test_subscription_created_handler_success(self, mock_stripe_modify):
         """Test successful customer.subscription.created event handling."""
         subscription_id = 'sub_test_created_123'
+        # An ended subscription on the same checkout intent stays canceled.
+        other_renewal = SelfServiceSubscriptionRenewalFactory(
+            checkout_intent=self.checkout_intent, stripe_subscription_id='sub_test_other', is_canceled=True,
+        )
         subscription_data = {
             'id': subscription_id,
             'status': StripeSubscriptionStatus.TRIALING,
@@ -2984,6 +3315,47 @@ class TestStripeEventHandler(TestCase):
         summary = event_data.summary
         self.assertEqual(summary.checkout_intent, self.checkout_intent)
         self.assertEqual(summary.subscription_status, StripeSubscriptionStatus.TRIALING)
+        other_renewal.refresh_from_db()
+        self.assertTrue(other_renewal.is_canceled)
+
+    @ddt.data(
+        # A created event retried or replayed after a later update scheduled a cancellation: keep it.
+        {'update_minutes_ago': 5, 'expect_cancel_kept': True},
+        # An update from before the created event doesn't block the reset.
+        {'update_minutes_ago': 15, 'expect_cancel_kept': False},
+    )
+    @ddt.unpack
+    @mock.patch('stripe.Subscription.modify')
+    def test_subscription_created_late_event_keeps_newer_cancellation_state(
+        self, mock_stripe_modify, update_minutes_ago, expect_cancel_kept,
+    ):
+        """
+        A customer.subscription.created handled after a later update of the same subscription (a retry or a
+        Dashboard replay) doesn't clear the cancellation that update scheduled.
+        """
+        subscription_id = 'sub_test_created_late'
+        cancel_at = timezone.now() + timedelta(days=30)
+        renewal = SelfServiceSubscriptionRenewalFactory(
+            checkout_intent=self.checkout_intent,
+            stripe_subscription_id=subscription_id,
+            is_canceled=False,
+            subscription_cancel_at=cancel_at,
+        )
+        self._create_existing_event_data_records(
+            subscription_id, event_type='customer.subscription.updated',
+            subscription_status=StripeSubscriptionStatus.ACTIVE, minutes_ago=update_minutes_ago,
+        )
+
+        self._dispatch_subscription_event(
+            subscription_id, StripeSubscriptionStatus.TRIALING, minutes_ago=10,
+            event_type='customer.subscription.created',
+        )
+
+        renewal.refresh_from_db()
+        self.assertFalse(renewal.is_canceled)
+        self.assertEqual(renewal.subscription_cancel_at, cancel_at if expect_cancel_kept else None)
+        # The rest of the handler still runs.
+        mock_stripe_modify.assert_called_once()
 
     @mock.patch('stripe.Subscription.modify')
     def test_subscription_created_handler_checkout_intent_not_found(self, mock_stripe_modify):
