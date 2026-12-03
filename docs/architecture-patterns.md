@@ -291,6 +291,41 @@ patch the getter, or patch the `stripe.<Resource>` call to return a real object 
 `stripe.<Resource>.construct_from(data, stripe.api_key)`, not a plain dict. A dict has `.get` where a `StripeObject`
 doesn't, so it hides that bug, and it has no `.to_dict()`. Clear `TieredCache` before and after.
 
+### 31. Match a self-service renewal to a Stripe period with one helper
+
+A checkout intent can have more than one Stripe subscription, so a renewal belongs to a Stripe period only when it
+has the same `stripe_subscription_id` and its `effective_date` is on the period start's UTC date (ADR 0035). Use
+`SelfServiceSubscriptionRenewal.for_stripe_period()` for every such lookup instead of filtering
+`checkout_intent.renewals` by date, so all handlers agree on which renewal pays for which period. Read the period
+from a Stripe subscription payload with `customer_billing.utils.get_subscription_period()`: Stripe puts it on the
+subscription item, not the subscription.
+
+### 32. Read remote data before taking row locks; validation inside the lock reads the cache
+
+When a write under `select_for_update()` is validated against data from another service (e.g. `SubsidyAccessPolicy.save()`
+runs `clean_spend_limit()`, which reads the subsidy's `total_deposits` through `subsidy_record()`), fetch that data
+before `transaction.atomic()` opens, so the lock is never held across a network call:
+
+- **Clear the cache, then read.** `subsidy_record()` is request-cached and returns a cached record even with
+  `raise_on_error=True`, so call `policy.clear_cached_subsidy_record()` first. A record cached earlier in the request,
+  or by an earlier Celery task in the same worker, may predate the change you are about to rely on.
+- **Inside the block, validation reads the warm cache** and makes no network call. A failed read happens before any
+  write, so it is safe to retry.
+- **A validation failure may be a race, not a real failure.** The rows read under the lock can include a change whose
+  remote counterpart landed after your read (e.g. another top-up's spend-limit raise, without its deposit). Let the
+  block roll back, read the remote data again, and treat the failure as retryable if it changed. Only the check that
+  uses the remote data can fail this way: `full_clean()` keys its errors by field, so when that field (`spend_limit`)
+  isn't among them, another validator failed and a retry would fail the same way.
+- **Don't rely on the model's validation to refuse an unusable row.** `clean_spend_limit()` skips inactive budgets,
+  and nothing refuses a retired one, so check `policy.is_redemption_enabled` under the lock yourself.
+- **Lock rows in one fixed order** (e.g. the policy, then the top-up) and re-check the state under the lock, since the
+  record may have moved while you were reading.
+- **Call it outside any transaction.** Inside one, the block is a savepoint, and InnoDB keeps its row locks after the
+  savepoint rolls back, until the outer transaction ends.
+- **Testing:** under `TestCase`, `connection.in_atomic_block` is always `True`; use a `TransactionTestCase` and record
+  `connection.in_atomic_block` from the mocked client to prove the call happened outside the block. Example:
+  `customer_billing/top_up_fulfillment.py`, `docs/references/learner_credit_top_ups.md`.
+
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator
 - Use separate serializers for request/response
