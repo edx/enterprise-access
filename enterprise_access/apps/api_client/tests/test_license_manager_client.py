@@ -5,11 +5,12 @@ import uuid
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
+import ddt
 from django.conf import settings
 from django.test import RequestFactory, TestCase
 from requests.exceptions import HTTPError
 
-from enterprise_access.apps.api_client.exceptions import APIClientException
+from enterprise_access.apps.api_client.exceptions import APIClientException, RenewalProcessingError
 from enterprise_access.apps.api_client.license_manager_client import (
     NEW_SUBSCRIPTION_CHANGE_REASON,
     OTHER_SUBSCRIPTION_CHANGE_REASON,
@@ -377,6 +378,7 @@ class TestLicenseManagerUserApiClient(MockLicenseManagerMetadataMixin):
         self.assertEqual(result, expected_result)
 
 
+@ddt.ddt
 class TestLicenseManagerRenewalProcessing(TestCase):
     """
     Test License Manager client renewal processing functionality.
@@ -405,6 +407,29 @@ class TestLicenseManagerRenewalProcessing(TestCase):
             expected_url,
             timeout=settings.LICENSE_MANAGER_CLIENT_TIMEOUT
         )
+
+    @ddt.data(
+        (409, RenewalProcessingError),
+        (422, RenewalProcessingError),
+        (404, APIClientException),
+        (500, APIClientException),
+    )
+    @ddt.unpack
+    @mock.patch('enterprise_access.apps.api_client.base_oauth.OAuthAPIClient', autospec=True)
+    def test_process_subscription_plan_renewal_error_by_status(
+        self, status_code, expected_exception, mock_oauth_client,
+    ):
+        """
+        A renewal License Manager refuses (409/422) raises RenewalProcessingError; other errors don't.
+        """
+        response = mock.Mock(status_code=status_code, content=b'{"error": "nope"}')
+        mock_oauth_client.return_value.post.return_value.raise_for_status.side_effect = HTTPError(response=response)
+
+        with self.assertRaises(APIClientException) as context:
+            LicenseManagerApiClient().process_subscription_plan_renewal(123)
+
+        self.assertIs(type(context.exception), expected_exception)
+        self.assertIn('nope', str(context.exception))
 
     @mock.patch('enterprise_access.apps.api_client.base_oauth.OAuthAPIClient', autospec=True)
     def test_process_subscription_plan_renewal_http_error(self, mock_oauth_client):

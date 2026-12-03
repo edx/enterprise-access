@@ -152,7 +152,7 @@ Manager renewal.
   title already exists under the customer agreement, e.g. one created by hand. Rename the conflicting plan in
   the License Manager Django admin (subscription plans), or change the renewal's `renewed_plan_title` through
   the API below.
-- **"Cannot renew for fewer than the number of original activated licenses"** (License Manager 500). The
+- **"Cannot renew for fewer than the number of original activated licenses"** (License Manager 422). The
   renewal invoice's seat count is below the licenses year 1 copies forward (assigned plus activated). Either
   the customer frees up licenses, or CS raises the renewal's `number_of_licenses` through the API below and
   adjusts the Stripe subscription quantity to match.
@@ -190,6 +190,31 @@ Salesforce opportunity ID.
 `invoice.created` and `invoice.payment_failed` with no processed paid plan to keep active log
 `outcome=halted` but don't fail the webhook, since a retry can't fix that. `invoice.paid` halts on the same
 problem and does fail, so it keeps alerting.
+
+## Trial->paid renewal (first paid invoice)
+
+The first paid `invoice.paid` after the trial processes the provisioning-time `SelfServiceSubscriptionRenewal`
+(`_handle_invoice_paid_status_updated()`):
+
+1. It activates the first paid plan (`renewed_subscription_plan_uuid`, set at provisioning) **before** asking
+   License Manager to process the renewal, so a renewal that can't be processed never leaves the customer
+   without an active plan.
+2. License Manager's `process/` endpoint merges into the paid plan instead of requiring it to be empty. If the
+   first charge fails (e.g. a card decline) the trial ends while Stripe retries, and admins can assign licenses
+   on the paid plan before the renewal runs (ENT-12568). Learners who already hold a license there keep it, and
+   the rest of the trial learners are copied into its unassigned licenses.
+3. If License Manager still refuses (409/422, e.g. the paid plan's assigned licenses plus the trial learners
+   exceed its seats), the client raises `RenewalProcessingError`. The handler logs
+   `[SSPTrialToPaidRenewal] outcome=halted checkout_intent=... renewal_id=... subscription_plan_renewal_id=...
+   stripe_event_id=...` at ERROR and returns 2xx: a redelivery can't fix it, and it would page on-call and
+   email the customer again. Alert on that log line. The renewal stays unprocessed: fix the seats (or the
+   licenses) in License Manager, then call `process/` for `subscription_plan_renewal_id` and set the local
+   record's `processed_at`. Any other error is raised, so Stripe redelivers the event.
+4. The payment receipt is queued first, so it goes out even when the rest of the handler keeps failing (a
+   seat-change invoice, for example, has no renewal and raises on every delivery). It's queued on the event's
+   first delivery only: `persist_stripe_event()` marks the delivery that created the `StripeEventData` record,
+   and `_send_payment_receipt_once()` skips Stripe redeliveries and Django admin replays. If queuing fails on the
+   first delivery (a broker error), that receipt is lost; it's logged at ERROR, so resend it by hand.
 
 ## Gotchas
 
