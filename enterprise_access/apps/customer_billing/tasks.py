@@ -623,7 +623,8 @@ def _get_renewal_payment_method_display(subscription):
     """
     Describe the payment method Stripe will charge at renewal, as ``_format_payment_method`` does: the
     subscription's own, else the Stripe customer's default. None if there is none, it is another kind, or Stripe
-    can't find it: the email is sent without it, and the Braze template shows its fallback text.
+    can't find it or refuses to give it (e.g. an API key restricted without that permission): the email is sent
+    without it, since the task doesn't retry those errors, and the Braze template shows its fallback text.
     """
     payment_method_id = subscription.get('default_payment_method')
     if not payment_method_id:
@@ -633,7 +634,7 @@ def _get_renewal_payment_method_display(subscription):
         return None
     try:
         payment_method = get_stripe_payment_method(payment_method_id)
-    except stripe.InvalidRequestError as exc:
+    except (stripe.InvalidRequestError, stripe.PermissionError) as exc:
         logger.warning(
             'Renewal email for Stripe subscription %s sent without its payment method %s: %s',
             subscription.get('id'), payment_method_id, exc,
@@ -669,18 +670,27 @@ def _get_renewing_subscription(stripe_subscription_id, email_description):
     return subscription, first_item
 
 
+def _format_braze_date(timestamp, offset=None):
+    """
+    A Unix timestamp, moved by ``offset`` (a ``timedelta`` or ``relativedelta``) if given, as a date for a Braze email,
+    e.g. "Jan 01, 2027". None for a missing timestamp.
+    """
+    if not timestamp:
+        return None
+    date = datetime_from_timestamp(timestamp) + (offset or relativedelta())
+    return format_datetime_obj(date, output_pattern=BRAZE_DATE_FORMAT_2)
+
+
 def _next_renewal_properties(subscription, first_item, upcoming_invoice):
     """
     The trigger properties of an email about a subscription's next renewal: its date, the term it starts, the
     licenses, what Stripe will charge (``upcoming_invoice``, Stripe's preview of the renewal invoice: licenses x
     price, less any coupon, plus pending invoice items) and the payment method it will be charged to.
     """
-    renewal_date = datetime_from_timestamp(first_item['current_period_end'])
+    renewal_timestamp = first_item['current_period_end']
     return {
-        'renewal_date': format_datetime_obj(renewal_date, output_pattern=BRAZE_DATE_FORMAT_2),
-        'new_term_end_date': format_datetime_obj(
-            renewal_date + relativedelta(years=1), output_pattern=BRAZE_DATE_FORMAT_2,
-        ),
+        'renewal_date': _format_braze_date(renewal_timestamp),
+        'new_term_end_date': _format_braze_date(renewal_timestamp, offset=relativedelta(years=1)),
         'license_count': first_item.get('quantity'),
         'renewal_amount': format_cents_for_user_display(upcoming_invoice['amount_due']),
         'payment_method': _get_renewal_payment_method_display(subscription),
@@ -728,13 +738,6 @@ def send_renewal_reminder_email_task(
             subscription, first_item, get_upcoming_invoice(subscription['customer'], stripe_subscription_id),
         ),
     )
-
-
-def _format_braze_date(timestamp):
-    """A Unix timestamp as a date for a Braze email, e.g. "Jan 01, 2027"; None for a missing timestamp."""
-    if not timestamp:
-        return None
-    return format_datetime_obj(datetime_from_timestamp(timestamp), output_pattern=BRAZE_DATE_FORMAT_2)
 
 
 def _format_list_price_renewal_amount(subscription_item):
@@ -811,7 +814,10 @@ def send_renewal_reinstatement_email_task(
     subscription, first_item = _get_renewing_subscription(stripe_subscription_id, 'Renewal reinstatement email')
     if not subscription:
         return
-    upcoming_invoice = get_upcoming_invoice(subscription['customer'], stripe_subscription_id).to_dict()
+    # Not get_upcoming_invoice: its 60-second cache could hide a seat or coupon change made just before reinstating.
+    upcoming_invoice = stripe.Invoice.create_preview(
+        customer=subscription['customer'], subscription=stripe_subscription_id,
+    ).to_dict()
     _send_paid_lifecycle_campaign(
         checkout_intent_id,
         'renewal_reinstatement',
@@ -822,8 +828,19 @@ def send_renewal_reinstatement_email_task(
     )
 
 
-@shared_task(base=LoggedTaskWithRetry, autoretry_for=(*LoggedTaskWithRetry.autoretry_for, *TRANSIENT_STRIPE_ERRORS))
-def send_renewal_failed_payment_email_task(checkout_intent_id: int, stripe_subscription_id: str):
+# How long the failed renewal payment email waits for invoice.payment_failed to start the grace period, since Stripe
+# can deliver that event after the past_due update that queues the email: up to this many retries, this many seconds
+# apart. At most Celery's default max_retries (3): self.retry is called without max_retries (see the task).
+RENEWAL_GRACE_PERIOD_WAIT_RETRIES = 3
+RENEWAL_GRACE_PERIOD_WAIT_SECONDS = 60
+
+
+@shared_task(
+    bind=True,
+    base=LoggedTaskWithRetry,
+    autoretry_for=(*LoggedTaskWithRetry.autoretry_for, *TRANSIENT_STRIPE_ERRORS),
+)
+def send_renewal_failed_payment_email_task(self, checkout_intent_id: int, stripe_subscription_id: str):
     """
     Send the failed renewal payment email when a paid subscription's renewal charge fails and its grace week starts:
     the current plan stays active for ``ANNUAL_RENEWAL_GRACE_PERIOD`` after the renewal date while Stripe retries.
@@ -833,6 +850,11 @@ def send_renewal_failed_payment_email_task(checkout_intent_id: int, stripe_subsc
     The subscription is read again from Stripe, so nothing is sent if the invoice was paid after this was queued.
     If the failing invoice isn't the renewal invoice (e.g. a mid-term change), there is no grace week, so the
     billing error email is sent instead.
+
+    The email promises the grace week, so it is sent only once ``invoice.payment_failed`` has kept the current plan
+    active (``CheckoutIntent.in_renewal_grace_period``). Stripe can deliver that event after the ``past_due`` update,
+    so the task waits for it, ``RENEWAL_GRACE_PERIOD_WAIT_RETRIES`` times. If the grace period still hasn't started
+    (e.g. keeping the plan active halted), the plan ends on the renewal date and the billing error email is sent.
 
     Args:
         checkout_intent_id (int): ID of the CheckoutIntent record
@@ -861,16 +883,33 @@ def send_renewal_failed_payment_email_task(checkout_intent_id: int, stripe_subsc
         send_billing_error_email_task.delay(checkout_intent_id=checkout_intent_id)
         return
 
-    renewal_date = datetime_from_timestamp(renewal_period_start)
-    amount_due = latest_invoice.get('amount_due')
+    if not CheckoutIntent.objects.filter(id=checkout_intent_id, in_renewal_grace_period=True).exists():
+        if self.request.retries < RENEWAL_GRACE_PERIOD_WAIT_RETRIES:
+            logger.info(
+                'Renewal failed payment email for Stripe subscription %s waits for its grace period to start '
+                '(CheckoutIntent %s, attempt %s)', stripe_subscription_id, checkout_intent_id, self.request.retries + 1,
+            )
+            # Not max_retries=...: Celery keeps it on the task as override_max_retries, and so would cap the
+            # autoretries of every later run of this task in the worker.
+            raise self.retry(countdown=RENEWAL_GRACE_PERIOD_WAIT_SECONDS)
+        logger.warning(
+            'Stripe subscription %s is past due on its renewal invoice %s, but its grace period never started '
+            '(CheckoutIntent %s): queuing the billing error email instead of the renewal failed payment email',
+            stripe_subscription_id, latest_invoice.get('id'), checkout_intent_id,
+        )
+        send_billing_error_email_task.delay(checkout_intent_id=checkout_intent_id)
+        return
+
+    # What is left to pay: less than amount_due after a partial payment or a credit.
+    amount_due = latest_invoice.get('amount_remaining')
+    if amount_due is None:
+        amount_due = latest_invoice.get('amount_due')
     _send_paid_lifecycle_campaign(
         checkout_intent_id,
         'renewal_failed_payment',
         'renewal failed payment email',
-        renewal_date=format_datetime_obj(renewal_date, output_pattern=BRAZE_DATE_FORMAT_2),
-        grace_end_date=format_datetime_obj(
-            renewal_date + ANNUAL_RENEWAL_GRACE_PERIOD, output_pattern=BRAZE_DATE_FORMAT_2,
-        ),
+        renewal_date=_format_braze_date(renewal_period_start),
+        grace_end_date=_format_braze_date(renewal_period_start, offset=ANNUAL_RENEWAL_GRACE_PERIOD),
         new_term_end_date=_format_braze_date(first_item.get('current_period_end')),
         license_count=first_item.get('quantity'),
         amount_due=format_cents_for_user_display(amount_due) if amount_due is not None else None,
@@ -887,11 +926,20 @@ def send_renewal_receipt_email_task(checkout_intent_id: int, invoice_data: dict)
     grace week keeps its original term dates, so its payment date can be after the renewal date. A first paid year
     gets ``send_payment_receipt_email`` instead.
 
+    The handler queues it only after renewing the term the invoice's subscription line bills, so an invoice without
+    that line is a bug: it is logged as an error and no receipt is sent, rather than one without its term and licenses.
+
     Args:
         checkout_intent_id (int): ID of the CheckoutIntent record
         invoice_data (dict): The Stripe payload of the paid renewal invoice.
     """
-    term_line = get_subscription_term_line(invoice_data) or {}
+    term_line = get_subscription_term_line(invoice_data)
+    if not term_line:
+        logger.error(
+            'Renewal receipt not sent: Stripe invoice %s has no subscription term line (CheckoutIntent %s)',
+            invoice_data.get('id'), checkout_intent_id,
+        )
+        return
     period = term_line.get('period') or {}
     amount_paid = invoice_data.get('amount_paid')
     _send_paid_lifecycle_campaign(

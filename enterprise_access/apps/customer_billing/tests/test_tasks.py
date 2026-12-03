@@ -24,7 +24,10 @@ from enterprise_access.apps.customer_billing.models import (
     StripeEventData,
     StripeEventSummary
 )
+from enterprise_access.apps.customer_billing.stripe_api import get_upcoming_invoice
 from enterprise_access.apps.customer_billing.tasks import (
+    RENEWAL_GRACE_PERIOD_WAIT_RETRIES,
+    RENEWAL_GRACE_PERIOD_WAIT_SECONDS,
     _build_common_trigger_properties,
     _format_currency_for_braze,
     _send_cancelation_campaign,
@@ -557,16 +560,20 @@ class TestSendPaidSubscriptionLifecycleEmailTasks(SetProductMixin, TestCase):
             task(self.checkout_intent.id, *args)
 
 
-# When the reminder test subscription's current term ends (2027-01-01), as the command passes it to the task.
+# The renewal email tests' subscription is in its second paid year: it renewed on 2026-01-01 (RENEWED_AT) and renews
+# again on 2027-01-01 (RENEWS_AT), the term end the reminder command passes to the task.
+RENEWED_AT = 1767225600
 RENEWS_AT = 1798761600
 
 
-@ddt.ddt
-class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
-    """Tests for send_renewal_reminder_email_task."""
+class RenewalEmailTaskMixin(SetProductMixin):
+    """
+    For the tasks that email the admins about a paid subscription's renewal: one admin recipient, the default
+    subscription and its upcoming invoice, a Visa card on file, and an Essentials product's academy title.
+    """
 
     def setUp(self):
-        """One admin recipient, the default subscription, its upcoming invoice and a Visa card on file."""
+        super().setUp()
         self.checkout_intent = CheckoutIntent.create_intent(
             user=UserFactory(), slug="test-enterprise", name="Test Enterprise", quantity=10,
         )
@@ -581,11 +588,19 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
         self.mock_get_subscription = self.enterContext(mock.patch(f'{tasks_path}.stripe.Subscription.retrieve'))
         self.mock_get_subscription.return_value = self._subscription()
         # The real, cached get_upcoming_invoice runs on a fake preview: a 10% coupon off the $12,000 list price, plus
-        # a $50 adjustment.
+        # a $50 adjustment, which Stripe lists before the subscription's line.
         TieredCache.dangerous_clear_all_tiers()
         self.addCleanup(TieredCache.dangerous_clear_all_tiers)
         self.mock_create_preview = self.enterContext(mock.patch('stripe.Invoice.create_preview'))
-        self.mock_create_preview.return_value = stripe.Invoice.construct_from({'amount_due': 1085000}, stripe.api_key)
+        self.mock_create_preview.return_value = stripe.Invoice.construct_from({
+            'amount_due': 1085000, 'lines': {'data': [
+                {'parent': {'type': 'invoice_item_details'}, 'amount': 5000, 'quantity': 1},
+                {
+                    'parent': {'type': SUBSCRIPTION_ITEM_TYPE, 'subscription_item_details': {'proration': False}},
+                    'amount': 1200000, 'quantity': 10, 'discount_amounts': [{'amount': 120000}],
+                },
+            ]},
+        }, stripe.api_key)
         self.mock_get_customer = self.enterContext(mock.patch(f'{tasks_path}.get_stripe_customer'))
         self.mock_payment_method = self.enterContext(mock.patch(f'{tasks_path}.get_stripe_payment_method'))
         self.mock_payment_method.return_value = stripe.PaymentMethod.construct_from(
@@ -598,17 +613,31 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
 
     @staticmethod
     def _subscription(**overrides):
-        """An active subscription of 10 licenses at $1,200 each, renewing on 2027-01-01."""
+        """An active subscription of 10 licenses at $1,200 each, in its second paid year (RENEWED_AT to RENEWS_AT)."""
         return AttrDict.wrap({
             'id': 'sub_test', 'status': 'active', 'cancel_at': None, 'cancel_at_period_end': False,
             'customer': 'cus_test', 'default_payment_method': 'pm_subscription',
             'items': {'data': [{
-                'quantity': 10,
-                'current_period_end': RENEWS_AT,
-                'price': {'unit_amount': 120000, 'currency': 'usd'},
+                'quantity': 10, 'price': {'unit_amount': 120000, 'currency': 'usd'},
+                'current_period_start': RENEWED_AT, 'current_period_end': RENEWS_AT,
             }]},
             **overrides,
         })
+
+    def _sent_properties(self, expected_campaign):
+        """The trigger properties of the one email sent, after checking it went to the admin on the campaign."""
+        self.send_message.assert_called_once()
+        self.assertEqual(self.send_message.call_args[0][0], expected_campaign)
+        self.assertEqual(self.send_message.call_args[1]['recipients'], [{'external_user_id': '1'}])
+        props = self.send_message.call_args[1]['trigger_properties']
+        self.assertEqual(props['organization'], 'Test Enterprise')
+        self.assertEqual(props['billing_url'], f'{settings.ENTERPRISE_ADMIN_PORTAL_URL}/test-enterprise/admin/billing')
+        return props
+
+
+@ddt.ddt
+class TestSendRenewalReminderEmailTask(RenewalEmailTaskMixin, TestCase):
+    """Tests for send_renewal_reminder_email_task."""
 
     @ddt.data(
         # 40-day reminder for a Teams plan (no academy).
@@ -645,22 +674,17 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
 
         send_renewal_reminder_email_task(self.checkout_intent.id, 'sub_test', email_type, RENEWS_AT)
 
-        self.send_message.assert_called_once()
-        self.assertEqual(self.send_message.call_args[0][0], getattr(settings, campaign_setting))
-        self.assertEqual(self.send_message.call_args[1]['recipients'], [{'external_user_id': '1'}])
-        props = self.send_message.call_args[1]['trigger_properties']
+        props = self._sent_properties(getattr(settings, campaign_setting))
         self.assertEqual(props['product_type'], product_type)
         self.assertEqual(props['product_type_display'], product_type_display)
         # Tells apart the same-day reminders for an enterprise's Essentials academies.
         self.assertEqual(props.get('academy_name'), 'AI Academy' if academy_uuid else None)
-        self.assertEqual(props['organization'], 'Test Enterprise')
         self.assertEqual(props['renewal_date'], 'Jan 01, 2027')
         self.assertEqual(props['new_term_end_date'], 'Jan 01, 2028')
         self.assertEqual(props['license_count'], 10)
         # The upcoming invoice's amount due, after the coupon and adjustment, not licenses x list price.
         self.assertEqual(props['renewal_amount'], '$10,850.00 USD')
         self.assertEqual(props['payment_method'], 'Visa ending in 1234')
-        self.assertEqual(props['billing_url'], f'{settings.ENTERPRISE_ADMIN_PORTAL_URL}/test-enterprise/admin/billing')
         self.mock_get_subscription.assert_called_once_with('sub_test')
         self.mock_create_preview.assert_called_once_with(customer='cus_test', subscription='sub_test')
         self.mock_payment_method.assert_called_once_with('pm_subscription')
@@ -705,6 +729,12 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
         {
             'subscription_payment_method': 'pm_subscription',
             'lookup_error': stripe.InvalidRequestError('No such PaymentMethod', param='id'),
+            'expected': None,
+        },
+        # Or one Stripe won't give, e.g. to an API key restricted without that permission: not retried either.
+        {
+            'subscription_payment_method': 'pm_subscription',
+            'lookup_error': stripe.PermissionError('The provided key does not have the required permissions'),
             'expected': None,
         },
     )
@@ -821,44 +851,17 @@ class TestSendRenewalReminderEmailTask(SetProductMixin, TestCase):
         self.assertEqual(mock_retry.called, raised is Retry)
 
 
-# A subscription in its second paid year: it renewed on 2026-01-01 and renews again on 2027-01-01 (RENEWS_AT).
-RENEWED_AT = 1767225600
-
-
 @ddt.ddt
-class TestSendRenewalTermEmailTasks(TestCase):
+class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
     """
     Tests for the emails of a paid subscription in a renewed term: send_renewal_cancellation_confirmation_email_task,
     send_renewal_reinstatement_email_task, send_renewal_failed_payment_email_task and send_renewal_receipt_email_task.
     """
 
     def setUp(self):
-        """One admin recipient, a Visa card on file, and Stripe reads patched."""
-        self.checkout_intent = CheckoutIntent.create_intent(
-            user=UserFactory(), slug="test-enterprise", name="Test Enterprise", quantity=10,
-        )
+        """The renewal email setup, plus the billing error fallback and the invoice payments Stripe lists."""
+        super().setUp()
         tasks_path = 'enterprise_access.apps.customer_billing.tasks'
-        mock_lms_client = self.enterContext(mock.patch(f'{tasks_path}.LmsApiClient'))
-        mock_lms_client.return_value.get_enterprise_customer_data.return_value = {
-            'admin_users': [{'email': 'admin@example.com', 'lms_user_id': 1}]
-        }
-        mock_braze_client = self.enterContext(mock.patch(f'{tasks_path}.BrazeApiClient'))
-        mock_braze_client.return_value.create_braze_recipient.return_value = {'external_user_id': '1'}
-        self.send_message = mock_braze_client.return_value.send_campaign_message
-        self.mock_get_subscription = self.enterContext(mock.patch(f'{tasks_path}.stripe.Subscription.retrieve'))
-        # The real, cached get_upcoming_invoice runs on a fake preview: a 10% coupon off the $12,000 list price.
-        TieredCache.dangerous_clear_all_tiers()
-        self.addCleanup(TieredCache.dangerous_clear_all_tiers)
-        self.mock_create_preview = self.enterContext(mock.patch('stripe.Invoice.create_preview'))
-        self.mock_create_preview.return_value = stripe.Invoice.construct_from({
-            'amount_due': 1080000, 'lines': {'data': [{
-                'parent': {'type': SUBSCRIPTION_ITEM_TYPE, 'subscription_item_details': {'proration': False}},
-                'amount': 1200000, 'quantity': 10, 'discount_amounts': [{'amount': 120000}],
-            }]},
-        }, stripe.api_key)
-        self.enterContext(mock.patch(f'{tasks_path}.get_stripe_customer'))
-        self.mock_payment_method = self.enterContext(mock.patch(f'{tasks_path}.get_stripe_payment_method'))
-        self.mock_payment_method.return_value = mock.Mock(type='card', card=mock.Mock(brand='visa', last4='1234'))
         self.mock_billing_error = self.enterContext(mock.patch(f'{tasks_path}.send_billing_error_email_task'))
         # No payment by default, as for an invoice paid from the customer's credit balance.
         self.mock_list_invoice_payments = self.enterContext(mock.patch('stripe.InvoicePayment.list'))
@@ -867,21 +870,6 @@ class TestSendRenewalTermEmailTasks(TestCase):
     # When the admin scheduled the cancellation, and later reversed it: the Stripe events' ``created``.
     CANCELED_AT = RENEWED_AT + 165 * 24 * 3600  # Jun 15, 2026
     REINSTATED_AT = RENEWED_AT + 200 * 24 * 3600  # Jul 20, 2026
-
-    @staticmethod
-    def _subscription(**overrides):
-        """
-        An active subscription of 10 licenses at $1,200 each, in its second paid year (2026-01-01 to 2027-01-01).
-        """
-        return AttrDict.wrap({
-            'id': 'sub_test', 'status': 'active', 'cancel_at': None, 'cancel_at_period_end': False,
-            'customer': 'cus_test', 'default_payment_method': 'pm_subscription',
-            'items': {'data': [{
-                'quantity': 10, 'price': {'unit_amount': 120000},
-                'current_period_start': RENEWED_AT, 'current_period_end': RENEWS_AT,
-            }]},
-            **overrides,
-        })
 
     @staticmethod
     def _invoice_payments(*payment_method_ids):
@@ -899,16 +887,6 @@ class TestSendRenewalTermEmailTasks(TestCase):
                 for index, pm_id in enumerate(payment_method_ids)
             ],
         }, stripe.api_key)
-
-    def _sent_properties(self, expected_campaign):
-        """The trigger properties of the one email sent, after checking it went to the admin on the campaign."""
-        self.send_message.assert_called_once()
-        self.assertEqual(self.send_message.call_args[0][0], expected_campaign)
-        self.assertEqual(self.send_message.call_args[1]['recipients'], [{'external_user_id': '1'}])
-        props = self.send_message.call_args[1]['trigger_properties']
-        self.assertEqual(props['organization'], 'Test Enterprise')
-        self.assertEqual(props['billing_url'], f'{settings.ENTERPRISE_ADMIN_PORTAL_URL}/test-enterprise/admin/billing')
-        return props
 
     @ddt.data(
         # Scheduled through the admin portal's cancel: Stripe sets both.
@@ -979,10 +957,32 @@ class TestSendRenewalTermEmailTasks(TestCase):
         self.assertEqual(props['renewal_date'], 'Jan 01, 2027')
         self.assertEqual(props['new_term_end_date'], 'Jan 01, 2028')
         self.assertEqual(props['license_count'], 10)
-        self.assertEqual(props['renewal_amount'], '$10,800.00 USD')
+        # The preview's amount due, with the $50 adjustment; the price per license is the term line's alone.
+        self.assertEqual(props['renewal_amount'], '$10,850.00 USD')
         self.assertEqual(props['price_per_license'], '$1,080.00 USD')
         self.assertEqual(props['payment_method'], 'Visa ending in 1234')
         self.mock_create_preview.assert_called_once_with(customer='cus_test', subscription='sub_test')
+
+    def test_reinstatement_reads_the_renewal_amount_uncached(self):
+        """
+        The renewal amount comes from Stripe, not get_upcoming_invoice's 60-second cache, so a seat or coupon change
+        made just before reinstating shows in the email.
+        """
+        # Previewed before the change (e.g. by the billing page), so the cache holds the old invoice.
+        get_upcoming_invoice('cus_test', 'sub_test')
+        # The admin drops to 5 licenses at $1,000 each.
+        self.mock_create_preview.return_value = stripe.Invoice.construct_from({
+            'amount_due': 500000, 'lines': {'data': [{
+                'parent': {'type': SUBSCRIPTION_ITEM_TYPE, 'subscription_item_details': {'proration': False}},
+                'amount': 500000, 'quantity': 5,
+            }]},
+        }, stripe.api_key)
+
+        send_renewal_reinstatement_email_task(self.checkout_intent.id, 'sub_test', self.REINSTATED_AT)
+
+        props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID)
+        self.assertEqual(props['renewal_amount'], '$5,000.00 USD')
+        self.assertEqual(props['price_per_license'], '$1,000.00 USD')
 
     @ddt.data(
         # Canceled again before the email was sent.
@@ -1001,16 +1001,35 @@ class TestSendRenewalTermEmailTasks(TestCase):
         self.send_message.assert_not_called()
         self.mock_create_preview.assert_not_called()
 
-    def _past_due_subscription(self, billing_reason='subscription_cycle', **overrides):
-        """The subscription after its renewal charge failed, with its unpaid renewal invoice expanded."""
+    def _past_due_subscription(self, billing_reason='subscription_cycle', invoice=None, **overrides):
+        """
+        The subscription after its renewal charge failed, with its unpaid renewal invoice expanded (updated with
+        ``invoice``).
+        """
         return self._subscription(**{
             'status': 'past_due',
             'latest_invoice': {
                 'id': 'in_renewal', 'billing_reason': billing_reason, 'amount_due': 1080000,
-                'hosted_invoice_url': 'https://invoice.stripe.com/i/renewal',
+                'amount_remaining': 1080000, 'hosted_invoice_url': 'https://invoice.stripe.com/i/renewal',
+                **(invoice or {}),
             },
             **overrides,
         })
+
+    def _start_grace_period(self):
+        """Do what invoice.payment_failed does once it has kept year 1 active for the grace week."""
+        self.checkout_intent.in_renewal_grace_period = True
+        self.checkout_intent.save(update_fields=['in_renewal_grace_period', 'modified'])
+
+    def _run_failed_payment_task(self):
+        """
+        Run the failed payment task as a worker would, its retries included (eager, so without their countdown), and
+        return the mock that wraps its ``retry``.
+        """
+        task = send_renewal_failed_payment_email_task
+        with mock.patch.object(task, 'retry', wraps=task.retry) as mock_retry:
+            task.apply(args=(self.checkout_intent.id, 'sub_test'), throw=False).get()
+        return mock_retry
 
     def test_failed_payment_gives_the_grace_week_deadline(self):
         """
@@ -1018,9 +1037,11 @@ class TestSendRenewalTermEmailTasks(TestCase):
         the card that was declined and where to pay.
         """
         self.mock_get_subscription.return_value = self._past_due_subscription()
+        self._start_grace_period()
 
-        send_renewal_failed_payment_email_task(self.checkout_intent.id, 'sub_test')
+        mock_retry = self._run_failed_payment_task()
 
+        mock_retry.assert_not_called()
         props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID)
         self.assertEqual(props['renewal_date'], 'Jan 01, 2026')
         self.assertEqual(props['grace_end_date'], 'Jan 08, 2026')
@@ -1032,12 +1053,29 @@ class TestSendRenewalTermEmailTasks(TestCase):
         self.mock_get_subscription.assert_called_once_with('sub_test', expand=['latest_invoice'])
         self.mock_billing_error.delay.assert_not_called()
 
+    @ddt.data(
+        # Part of the renewal invoice was already paid (e.g. a partial payment or a credit): only the rest is due.
+        ({'amount_remaining': 580000}, '$5,800.00 USD'),
+        # A payload without amount_remaining falls back to amount_due.
+        ({'amount_remaining': None}, '$10,800.00 USD'),
+    )
+    @ddt.unpack
+    def test_failed_payment_gives_what_is_left_to_pay(self, invoice, amount_due):
+        """The failed payment email's amount due is what the admin still has to pay on the renewal invoice."""
+        self.mock_get_subscription.return_value = self._past_due_subscription(invoice=invoice)
+        self._start_grace_period()
+
+        self._run_failed_payment_task()
+
+        props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID)
+        self.assertEqual(props['amount_due'], amount_due)
+
     @ddt.data('active', 'canceled')
     def test_failed_payment_not_sent_once_paid_or_ended(self, status):
         """Stripe is checked again before sending, so a renewal paid (or ended) meanwhile gets no email."""
         self.mock_get_subscription.return_value = self._past_due_subscription(status=status)
 
-        send_renewal_failed_payment_email_task(self.checkout_intent.id, 'sub_test')
+        self._run_failed_payment_task()
 
         self.send_message.assert_not_called()
         self.mock_billing_error.delay.assert_not_called()
@@ -1050,8 +1088,10 @@ class TestSendRenewalTermEmailTasks(TestCase):
         """
         self.mock_get_subscription.return_value = self._past_due_subscription(billing_reason=billing_reason)
 
-        send_renewal_failed_payment_email_task(self.checkout_intent.id, 'sub_test')
+        mock_retry = self._run_failed_payment_task()
 
+        # No grace week to wait for.
+        mock_retry.assert_not_called()
         self.send_message.assert_not_called()
         self.mock_billing_error.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
 
@@ -1062,10 +1102,64 @@ class TestSendRenewalTermEmailTasks(TestCase):
         """
         self.mock_get_subscription.return_value = self._past_due_subscription(items={'data': []})
 
-        send_renewal_failed_payment_email_task(self.checkout_intent.id, 'sub_test')
+        mock_retry = self._run_failed_payment_task()
 
+        mock_retry.assert_not_called()
         self.send_message.assert_not_called()
         self.mock_billing_error.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
+
+    def test_failed_payment_waits_for_the_grace_period_to_start(self):
+        """
+        Stripe can deliver invoice.payment_failed, which starts the grace period, after the past_due update that
+        queued the email. The task retries until the grace period has started, then sends the email once.
+        """
+        reads = []
+
+        def read_past_due_subscription(*args, **kwargs):
+            reads.append(args)
+            if len(reads) == 2:
+                # invoice.payment_failed was handled after the first attempt.
+                self._start_grace_period()
+            return self._past_due_subscription()
+        self.mock_get_subscription.side_effect = read_past_due_subscription
+
+        mock_retry = self._run_failed_payment_task()
+
+        mock_retry.assert_called_once_with(countdown=RENEWAL_GRACE_PERIOD_WAIT_SECONDS)
+        self.assertEqual(len(reads), 2)
+        props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID)
+        self.assertEqual(props['grace_end_date'], 'Jan 08, 2026')
+        self.mock_billing_error.delay.assert_not_called()
+
+    def test_failed_payment_without_a_grace_period_sends_the_billing_error_email(self):
+        """
+        If the grace period never starts (e.g. keeping year 1 active halted), year 1 ends on the renewal date, so the
+        email must not promise a grace week: once the task has waited for it, it queues the billing error email.
+        """
+        self.mock_get_subscription.return_value = self._past_due_subscription()
+
+        mock_retry = self._run_failed_payment_task()
+
+        self.assertEqual(
+            mock_retry.call_args_list,
+            [mock.call(countdown=RENEWAL_GRACE_PERIOD_WAIT_SECONDS)] * RENEWAL_GRACE_PERIOD_WAIT_RETRIES,
+        )
+        self.assertEqual(self.mock_get_subscription.call_count, RENEWAL_GRACE_PERIOD_WAIT_RETRIES + 1)
+        self.send_message.assert_not_called()
+        self.mock_billing_error.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
+
+    def test_failed_payment_paid_while_waiting_for_the_grace_period_sends_nothing(self):
+        """A renewal paid while the task waits for the grace period gets neither email."""
+        self.mock_get_subscription.side_effect = [
+            self._past_due_subscription(),
+            self._past_due_subscription(status='active'),
+        ]
+
+        mock_retry = self._run_failed_payment_task()
+
+        mock_retry.assert_called_once_with(countdown=RENEWAL_GRACE_PERIOD_WAIT_SECONDS)
+        self.send_message.assert_not_called()
+        self.mock_billing_error.delay.assert_not_called()
 
     RENEWAL_INVOICE = {
         'id': 'in_renewal', 'number': 'TEST-0002', 'amount_paid': 1085000,
@@ -1094,18 +1188,11 @@ class TestSendRenewalTermEmailTasks(TestCase):
         The renewal receipt gives the amount paid and the new term from the invoice's subscription line. A renewal
         paid late in the grace week keeps the original term dates, with the later payment date.
         """
-        self.checkout_intent.ssp_product = SspProduct.objects.create(
-            slug=f'receipt-test-{uuid4()}', stripe_price_lookup_key=f'receipt_test_{uuid4()}',
-            catalog_query_uuid=uuid4(), academy_uuid=academy_uuid, is_active=True,
-        )
-        self.checkout_intent.save()
+        self._set_product(academy_uuid)
         # Paid on Stripe's hosted invoice page with a card other than the subscription's default.
         self.mock_list_invoice_payments.return_value = self._invoice_payments('pm_paid_with')
 
-        with mock.patch.object(
-            SspProduct, 'academy_title', new_callable=mock.PropertyMock, return_value='AI Academy',
-        ):
-            send_renewal_receipt_email_task(self.checkout_intent.id, self.RENEWAL_INVOICE)
+        send_renewal_receipt_email_task(self.checkout_intent.id, self.RENEWAL_INVOICE)
 
         props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID)
         self.assertEqual(props['product_type'], product_type)
@@ -1126,21 +1213,28 @@ class TestSendRenewalTermEmailTasks(TestCase):
         self.mock_payment_method.assert_called_once_with('pm_paid_with')
         self.mock_get_subscription.assert_not_called()
 
-    def test_renewal_receipt_omits_what_the_invoice_lacks(self):
-        """
-        An invoice without a subscription line, payment time, PDF or card payment (e.g. paid from the customer's
-        credit balance) still sends, leaving those properties out.
-        """
-        send_renewal_receipt_email_task(self.checkout_intent.id, {'id': 'in_renewal', 'amount_paid': 1085000})
+    def test_renewal_receipt_paid_from_credit_balance_omits_the_payment_method(self):
+        """An invoice no PaymentIntent paid (e.g. from the customer's credit balance) gets a receipt without one."""
+        send_renewal_receipt_email_task(self.checkout_intent.id, self.RENEWAL_INVOICE)
 
         props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID)
-        self.assertEqual(props['amount_paid'], '$10,850.00 USD')
-        for key in (
-            'renewal_date', 'new_term_end_date', 'payment_date', 'license_count', 'price_per_license',
-            'payment_method', 'invoice_pdf_url',
-        ):
-            self.assertNotIn(key, props)
+        self.assertNotIn('payment_method', props)
+        self.assertEqual(props['license_count'], 10)
+        self.assertEqual(props['new_term_end_date'], 'Jan 01, 2027')
         self.mock_payment_method.assert_not_called()
+
+    def test_renewal_receipt_without_a_term_line_is_not_sent(self):
+        """
+        The handler queues the receipt only after renewing the term its invoice's subscription line bills, so an
+        invoice without that line is a bug: it is logged as an error, and no receipt goes out without its term and
+        licenses.
+        """
+        with self.assertLogs('enterprise_access.apps.customer_billing.tasks', level='ERROR') as logs:
+            send_renewal_receipt_email_task(self.checkout_intent.id, {'id': 'in_renewal', 'amount_paid': 1085000})
+
+        self.send_message.assert_not_called()
+        self.mock_list_invoice_payments.assert_not_called()
+        self.assertIn('in_renewal', logs.output[0])
 
     @ddt.data(
         # The payment method was deleted since.

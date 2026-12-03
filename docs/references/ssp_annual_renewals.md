@@ -75,7 +75,11 @@ and always null with the switch off). It reads only stored data: no Stripe call 
 4. Only then does it queue the renewal receipt (see "Emails in a renewed term"), and then it marks the record
    processed. A failed attempt, including a broker error while queuing the receipt, raises before the processed
    checkpoint, so Stripe's retry sends it. A replay of a processed renewal sends nothing. A retry repeats the
-   receipt if it was queued and the checkpoint save then failed (see architecture pattern #27).
+   receipt if it was queued and the checkpoint save then failed (see architecture pattern #27). This is an accepted
+   exception to ENT-12495's "a processing retry must not send a second receipt": it needs a database error between
+   queuing the receipt and the checkpoint save. Preventing it would need a durable "receipt sent" record (a
+   migration), or queuing after the checkpoint, which loses the receipt on a broker error instead. A Braze frequency
+   cap is no substitute: an Essentials customer can get two receipts the same day, one per academy.
 
 If `customer.subscription.deleted` has already canceled the subscription (its renewals are `is_canceled`, or a
 `customer.subscription.deleted` summary exists for its Stripe subscription id, which covers a stale
@@ -121,12 +125,20 @@ The trial's emails and the first paid year's receipt and "trial ended, subscript
   preview after the coupon.
 - **Reinstatement:** `reinstatement_date` (the Stripe event's `created`), `renewal_date`, `new_term_end_date`,
   `license_count`, `renewal_amount` (Stripe's invoice preview) and `payment_method`, as the 40-day and 72-hour
-  reminders compute them, plus `price_per_license` (the preview's term line, less its discounts).
+  reminders compute them, plus `price_per_license` (the preview's term line, less its discounts). The preview is
+  read uncached (`stripe.Invoice.create_preview`, not `get_upcoming_invoice`), so a seat or coupon change made just
+  before reinstating shows.
 - **Failed payment:** `renewal_date`, `grace_end_date` (renewal date + `ANNUAL_RENEWAL_GRACE_PERIOD`, the date year 1
-  is kept active to), `new_term_end_date`, `license_count`, `amount_due` and `invoice_url` (the unpaid invoice),
+  is kept active to), `new_term_end_date`, `license_count`, `amount_due` (what is left to pay on the unpaid
+  invoice: its `amount_remaining`, so a partial payment or credit is taken off, else its `amount_due`), `invoice_url`,
   `payment_method` (the card or bank account Stripe charges). Sent once, on the status change to `past_due`; Stripe's retries during
   the week don't change the status again. If the failing invoice isn't a `subscription_cycle` invoice (e.g. a
   mid-term change in a renewed term), there is no grace week, so the task queues the billing error email instead.
+  The email promises the grace week, so it is sent only once `invoice.payment_failed` has kept year 1 active
+  (`CheckoutIntent.in_renewal_grace_period`). Stripe can deliver that event after the `past_due` update, so the task
+  retries up to `RENEWAL_GRACE_PERIOD_WAIT_RETRIES` (3) times, `RENEWAL_GRACE_PERIOD_WAIT_SECONDS` (60) apart,
+  reading Stripe again each time. If the flag still isn't set (e.g. the extension halted, so year 1 ends on the
+  renewal date), it queues the billing error email instead.
 - **Receipt:** `renewal_date` and `new_term_end_date` (the invoice's term line, so a renewal paid late in the grace
   week keeps the original dates), `payment_date` (the invoice's `paid_at`), `license_count`, `amount_paid`,
   `price_per_license`, `payment_method`, `invoice_number`, `invoice_url` (the hosted invoice page) and
@@ -135,6 +147,9 @@ The trial's emails and the first paid year's receipt and "trial ended, subscript
   has no `Invoice.payment_intent`, so the task reads it from the invoice's paid `InvoicePayment`. It is left out when
   no PaymentIntent paid the invoice (e.g. it was paid from the customer's credit balance), or when Stripe refuses the
   lookup with an error the task doesn't retry (`InvalidRequestError`, `PermissionError`), so the receipt still goes.
+  The other renewal emails' `payment_method` (the one Stripe will charge) is left out on the same errors. An
+  invoice without a subscription term line gets no receipt and logs an error: the handler only queues the receipt
+  after renewing the term that line bills, so it would be a bug.
 
 All four also send `billing_url` (the admin portal's Billing tab) and the common `product_type`,
 `product_type_display`, `academy_name` and `organization`. A property with no value is left out rather than sent

@@ -179,7 +179,9 @@ state via ``customer.subscription.updated``. When we observe this state:
 
 *Braze Emails:* ``BRAZE_BILLING_ERROR_CAMPAIGN`` - Notifies admins of payment failure with link to update payment method.
 In a renewed term (year 2 or later) with ``ssp_paid_renewal`` on, ``BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID``
-is sent instead: the renewal charge failed and the grace week started (see "Emails in a Renewed Term" below).
+is sent instead: the renewal charge failed and the grace week started (see "Emails in a Renewed Term" below). It is
+sent only once ``invoice.payment_failed`` has kept the current plan active (``in_renewal_grace_period``); if that
+never happens, the billing error email is sent, since the plan then ends on the renewal date.
 
 **Subscription Cancellation (Scheduled)**
 
