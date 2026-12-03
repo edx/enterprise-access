@@ -972,7 +972,8 @@ class TestStripeEventHandler(TestCase):
             "customer.subscription.updated", subscription_data
         )
 
-        StripeEventHandler.dispatch(mock_event)
+        with self.assertLogs(HANDLERS_MODULE, level='INFO') as logs:
+            StripeEventHandler.dispatch(mock_event)
 
         # Paid subscriptions get the paid reinstatement email, not the trial one.
         mock_paid_email_task.delay.assert_called_once()
@@ -980,6 +981,12 @@ class TestStripeEventHandler(TestCase):
             mock_paid_email_task.delay.call_args.kwargs.get('checkout_intent_id'), self.checkout_intent.id,
         )
         mock_trial_email_task.delay.assert_not_called()
+        # The reinstatement writes one structured audit line.
+        audit_lines = [line for line in logs.output if 'outcome=reinstated' in line]
+        self.assertEqual(len(audit_lines), 1)
+        self.assertIn(f'checkout_intent_uuid={self.checkout_intent.uuid}', audit_lines[0])
+        self.assertIn(f'stripe_subscription_id={subscription_id}', audit_lines[0])
+        self.assertIn(f'event_id={mock_event.id}', audit_lines[0])
 
     @mock.patch(
         "enterprise_access.apps.customer_billing.stripe_event_handlers.send_trial_reinstatement_email_task"
@@ -1818,24 +1825,6 @@ class TestStripeEventHandler(TestCase):
         self._dispatch_subscription_event(subscription_id, minutes_ago=5)
 
         mock_status_updates.assert_not_called()
-
-    @mock.patch(f'{HANDLERS_MODULE}.send_paid_reinstatement_email_task')
-    def test_subscription_updated_reinstatement_writes_audit_log(self, _mock_reinstatement_email):
-        """A reinstatement writes a structured audit line with outcome=reinstated and the subscription id."""
-        subscription_id = 'sub_test_reinstate_audit'
-        self._create_existing_event_data_records(
-            subscription_id, subscription_status=StripeSubscriptionStatus.ACTIVE,
-            summary_cancel_at=timezone.now() + timedelta(days=30),
-        )
-
-        with self.assertLogs(HANDLERS_MODULE, level='INFO') as logs:
-            event = self._dispatch_subscription_event(subscription_id)
-
-        audit_lines = [line for line in logs.output if 'outcome=reinstated' in line]
-        self.assertEqual(len(audit_lines), 1)
-        self.assertIn(f'checkout_intent_uuid={self.checkout_intent.uuid}', audit_lines[0])
-        self.assertIn(f'stripe_subscription_id={subscription_id}', audit_lines[0])
-        self.assertIn(f'event_id={event.id}', audit_lines[0])
 
     @mock.patch(f'{HANDLERS_MODULE}.send_billing_error_email_task')
     @mock.patch(f'{HANDLERS_MODULE}.cancel_all_future_plans')
