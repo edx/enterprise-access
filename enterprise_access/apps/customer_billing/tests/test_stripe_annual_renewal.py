@@ -572,9 +572,15 @@ class TestAnnualRenewal(TestCase):
         return event
 
     @ddt.data(
-        (TEAMS_SLUG, TEAMS_PRICE_ID, 'Teams'),
-        ('ai-academy-yearly', 'price_ai_academy', 'Essentials AI Academy'),
-        ('data-academy-yearly', 'price_data_academy', 'Essentials Data Science Academy'),
+        # Teams.
+        {'product_slug': TEAMS_SLUG, 'price_id': TEAMS_PRICE_ID, 'product_name': 'Teams'},
+        # Essentials: renews onto the same academy, AI.
+        {'product_slug': 'ai-academy-yearly', 'price_id': 'price_ai_academy', 'product_name': 'Essentials AI Academy'},
+        # Essentials: renews onto the same academy, Data Science.
+        {
+            'product_slug': 'data-academy-yearly', 'price_id': 'price_data_academy',
+            'product_name': 'Essentials Data Science Academy',
+        },
     )
     @ddt.unpack
     def test_reinstated_subscription_renews_onto_the_same_product(self, product_slug, price_id, product_name):
