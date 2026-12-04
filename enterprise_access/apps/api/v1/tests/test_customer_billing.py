@@ -1633,7 +1633,10 @@ class BillingManagementSetDefaultPaymentMethodTests(BillingManagementBaseTest):
         )
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.json()['message'], 'Payment method set as default successfully')
+        self.assertEqual(response.json(), {
+            'message': 'Payment method set as default successfully',
+            'renewal_invoice_paid': None,
+        })
 
         # Verify Stripe API calls
         mock_payment_method_retrieve.assert_called_once_with(self.payment_method_id)
@@ -1739,6 +1742,135 @@ class BillingManagementSetDefaultPaymentMethodTests(BillingManagementBaseTest):
 
         self.assertEqual(response.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
         self.assertIn('error', response.json())
+
+    def _create_subscription_summary(self, subscription_status):
+        """
+        Store a customer.subscription.updated summary, as the webhook does, for the test enterprise's subscription.
+        """
+        event_data = StripeEventData.objects.create(
+            event_id=f'evt_set_default_{subscription_status}',
+            event_type='customer.subscription.updated',
+            checkout_intent=self.checkout_intent,
+            data={'data': {'object': {'default_payment_method': 'pm_declined'}}},
+        )
+        StripeEventSummary.objects.create(
+            stripe_event_data=event_data,
+            event_id=event_data.event_id,
+            event_type='customer.subscription.updated',
+            checkout_intent=self.checkout_intent,
+            stripe_event_created_at=timezone.now(),
+            stripe_subscription_id='sub_set_default',
+            subscription_status=subscription_status,
+        )
+
+    def _post_set_default(self):
+        url = reverse('api:v1:billing-management-set-default-payment-method', args=[self.payment_method_id])
+        return self.client.post(f'{url}?enterprise_customer_uuid={self.enterprise_uuid}', format='json')
+
+    @ddt.data(
+        # (stored status, status after modify, latest invoice status, Invoice.pay outcome, renewal_invoice_paid)
+        ('past_due', 'past_due', 'open', 'paid', True),
+        ('past_due', 'past_due', 'open', 'declined', False),
+        ('active', 'active', 'paid', None, None),
+        ('trialing', 'trialing', 'draft', None, None),
+        ('past_due', 'past_due', 'paid', None, None),
+    )
+    @ddt.unpack
+    @mock.patch('stripe.Invoice.pay')
+    @mock.patch('stripe.Subscription.modify')
+    @mock.patch('stripe.Customer.modify')
+    @mock.patch('stripe.PaymentMethod.retrieve')
+    def test_set_default_updates_subscription_and_pays_open_renewal_invoice(
+        self, stored_status, modified_status, invoice_status, pay_outcome, expected_paid,
+        mock_payment_method_retrieve, mock_customer_modify, mock_subscription_modify, mock_invoice_pay,
+    ):
+        """
+        With ssp_paid_renewal on, the subscription's own card is set too (Stripe charges it ahead of the customer's
+        default), and an open invoice on a past_due subscription is paid with the new card right away. A declined
+        payment still saves the default and reports renewal_invoice_paid false.
+        """
+        mock_payment_method_retrieve.return_value = AttrDict.wrap({'customer': self.stripe_customer_id})
+        mock_subscription_modify.return_value = mock.MagicMock(**{'to_dict.return_value': {
+            'id': 'sub_set_default',
+            'status': modified_status,
+            'latest_invoice': {'id': 'in_renewal', 'status': invoice_status},
+        }})
+        if pay_outcome == 'declined':
+            mock_invoice_pay.side_effect = stripe.error.CardError('Your card was declined.', None, 'card_declined')
+        self._create_subscription_summary(stored_status)
+
+        with override_waffle_switch(SSP_PAID_RENEWAL, True):
+            response = self._post_set_default()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()['renewal_invoice_paid'], expected_paid)
+        mock_customer_modify.assert_called_once_with(
+            self.stripe_customer_id,
+            invoice_settings={'default_payment_method': self.payment_method_id},
+        )
+        mock_subscription_modify.assert_called_once_with(
+            'sub_set_default',
+            default_payment_method=self.payment_method_id,
+            expand=['latest_invoice'],
+        )
+        if pay_outcome:
+            mock_invoice_pay.assert_called_once_with('in_renewal', payment_method=self.payment_method_id)
+        else:
+            mock_invoice_pay.assert_not_called()
+
+    @ddt.data(
+        # (switch on, stored subscription status or None for no summary)
+        (False, 'past_due'),
+        (True, 'canceled'),
+        (True, None),
+    )
+    @ddt.unpack
+    @mock.patch('stripe.Invoice.pay')
+    @mock.patch('stripe.Subscription.modify')
+    @mock.patch('stripe.Customer.modify')
+    @mock.patch('stripe.PaymentMethod.retrieve')
+    def test_set_default_leaves_subscription_alone(
+        self, switch_on, stored_status,
+        mock_payment_method_retrieve, mock_customer_modify, mock_subscription_modify, mock_invoice_pay,
+    ):
+        """
+        With ssp_paid_renewal off, for a canceled subscription, or with no subscription, only the customer's
+        default changes, as before.
+        """
+        mock_payment_method_retrieve.return_value = AttrDict.wrap({'customer': self.stripe_customer_id})
+        if stored_status:
+            self._create_subscription_summary(stored_status)
+
+        with override_waffle_switch(SSP_PAID_RENEWAL, switch_on):
+            response = self._post_set_default()
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIsNone(response.json()['renewal_invoice_paid'])
+        mock_customer_modify.assert_called_once()
+        mock_subscription_modify.assert_not_called()
+        mock_invoice_pay.assert_not_called()
+
+    @mock.patch('stripe.Invoice.pay')
+    @mock.patch('stripe.Subscription.modify')
+    @mock.patch('stripe.Customer.modify')
+    @mock.patch('stripe.PaymentMethod.retrieve')
+    def test_set_default_subscription_update_error(
+        self, mock_payment_method_retrieve, mock_customer_modify, mock_subscription_modify, mock_invoice_pay,
+    ):
+        """
+        If Stripe can't update the subscription's card, the request fails (422) so the admin can retry, rather than
+        reporting success while Stripe keeps charging the old card.
+        """
+        mock_payment_method_retrieve.return_value = AttrDict.wrap({'customer': self.stripe_customer_id})
+        mock_subscription_modify.side_effect = stripe.error.StripeError('Stripe API Error')
+        self._create_subscription_summary('past_due')
+
+        with override_waffle_switch(SSP_PAID_RENEWAL, True):
+            response = self._post_set_default()
+
+        self.assertEqual(response.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
+        mock_customer_modify.assert_called_once()
+        mock_invoice_pay.assert_not_called()
 
     def test_set_default_payment_method_no_checkout_intent(self):
         """
