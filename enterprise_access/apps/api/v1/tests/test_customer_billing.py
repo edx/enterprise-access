@@ -1819,10 +1819,14 @@ class BillingManagementSetDefaultPaymentMethodTests(BillingManagementBaseTest):
             mock_invoice_pay.assert_not_called()
 
     @ddt.data(
-        # (switch on, stored subscription status or None for no summary)
-        (False, 'past_due'),
-        (True, 'canceled'),
-        (True, None),
+        # (switch on, stored subscription status or None for no summary, customer mapping)
+        (False, 'past_due', None),
+        (True, 'canceled', None),
+        (True, None, None),
+        # EnterpriseStripeCustomer maps the enterprise to another Stripe customer than its CheckoutIntent's.
+        (True, 'past_due', 'other_customer'),
+        # EnterpriseStripeCustomer mapping and no CheckoutIntent (e.g. a Learner-Credit-only enterprise).
+        (True, None, 'no_checkout_intent'),
     )
     @ddt.unpack
     @mock.patch('stripe.Invoice.pay')
@@ -1830,14 +1834,23 @@ class BillingManagementSetDefaultPaymentMethodTests(BillingManagementBaseTest):
     @mock.patch('stripe.Customer.modify')
     @mock.patch('stripe.PaymentMethod.retrieve')
     def test_set_default_leaves_subscription_alone(
-        self, switch_on, stored_status,
+        self, switch_on, stored_status, customer_mapping,
         mock_payment_method_retrieve, mock_customer_modify, mock_subscription_modify, mock_invoice_pay,
     ):
         """
-        With ssp_paid_renewal off, for a canceled subscription, or with no subscription, only the customer's
-        default changes, as before.
+        With ssp_paid_renewal off, for a canceled subscription, with no subscription, or when the enterprise's
+        Stripe customer is not its CheckoutIntent's, only the customer's default changes, as before.
         """
-        mock_payment_method_retrieve.return_value = AttrDict.wrap({'customer': self.stripe_customer_id})
+        stripe_customer_id = self.stripe_customer_id
+        if customer_mapping:
+            stripe_customer_id = 'cus_test_mapped_customer'
+            EnterpriseStripeCustomerFactory(
+                enterprise_customer_uuid=self.enterprise_uuid,
+                stripe_customer_id=stripe_customer_id,
+            )
+        if customer_mapping == 'no_checkout_intent':
+            self.checkout_intent.delete()
+        mock_payment_method_retrieve.return_value = AttrDict.wrap({'customer': stripe_customer_id})
         if stored_status:
             self._create_subscription_summary(stored_status)
 
