@@ -59,6 +59,26 @@ and always null with the switch off). It reads only stored data: no Stripe call 
   Stripe charges the customer's default instead (`is_default` in `GET payment-methods`).
 - Showing the success state once is the portal's job.
 
+### Updating the card during the grace week
+
+The banner's button sends the admin to the Billing tab, whose "Set as default" calls
+`POST billing-management/payment-methods/{id}/set-default/`. A subscription created by checkout has its own
+`default_payment_method`, and Stripe charges it ahead of the customer's default, so updating only the customer's
+`invoice_settings.default_payment_method` would leave Stripe retrying the declined card. With the switch on, the
+endpoint also:
+
+1. Sets the new card as the subscription's `default_payment_method` (subscriptions that are `trialing`, `active`,
+   `past_due` or `unpaid`; a canceled one can't be modified). The `customer.subscription.updated` webhook then
+   turns `pending_if_incomplete` back on, as for any change of the subscription's card.
+2. If the subscription is `past_due` and its latest invoice is `open`, pays it now with `Invoice.pay` instead of
+   waiting for Stripe's next retry. `invoice.paid` then processes the renewal and clears the grace period as usual.
+   A declined card fires `invoice.payment_failed` again, which keeps the same grace period (absolute date, saved
+   only on a change), and sends no new billing error email (that only goes out on the move into `past_due`).
+
+The response adds `renewal_invoice_paid`: `true` or `false` when an open invoice was charged, `null` otherwise
+(including with the switch off, where only the customer's default changes, as before). A declined card still
+leaves the new default saved. If updating the subscription fails, the endpoint returns 422 so the admin can retry.
+
 ## Processing a paid renewal
 
 1. `resolve_renewal_product()` checks the invoice's Stripe Prices: each one must resolve to the checkout

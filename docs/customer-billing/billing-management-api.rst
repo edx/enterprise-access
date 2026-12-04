@@ -99,9 +99,13 @@ Set a payment method as the default for invoicing.
 * **Permission:** ``BILLING_MANAGEMENT_ACCESS_PERMISSION``
 * **URL Params:** ``payment_method_id`` (required)
 * **Query Params:** ``enterprise_customer_uuid`` (required)
-* **Response:** ``{'message': 'Payment method set as default successfully'}``
+* **Response:** ``{'message': 'Payment method set as default successfully', 'renewal_invoice_paid': null}``
 * **Status Codes:** 200 (success), 400 (missing params), 403 (permission denied), 404 (not found), 422 (Stripe error)
 * **Validation:** Verifies payment method belongs to customer before setting as default
+* **With the** ``ssp_paid_renewal`` **switch on:** also sets the card as the subscription's own
+  ``default_payment_method`` (which Stripe charges first), and pays an open invoice on a ``past_due`` subscription
+  with it. ``renewal_invoice_paid`` is ``true`` or ``false`` when that payment was attempted, otherwise ``null``.
+  See ``docs/references/ssp_annual_renewals.md``.
 
 **DELETE /payment-methods/{payment_method_id}/**
 
