@@ -242,6 +242,9 @@ RENEWAL_REMINDER_LEAD_TIMES = {
     'renewal_reminder_72_hour': timedelta(hours=72),
 }
 
+# How long a paid plan stays active past its end date while its annual renewal invoice is unpaid.
+ANNUAL_RENEWAL_GRACE_PERIOD = timedelta(days=7)
+
 
 class StripeSubscriptionStatus(StrEnum):
     """

@@ -689,6 +689,12 @@ BRAZE_ENTERPRISE_PROVISION_SUBSCRIPTION_RENEWAL_NOTICE_CAMPAIGN = ''
 # subscription renews, used by both Teams and Essentials. Sent by the send_renewal_reminder_emails command.
 BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID = ''
 BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID = ''
+# Shared Braze campaigns for a paid subscription in a renewed term (year 2 or later), used by both Teams and
+# Essentials with the ssp_paid_renewal switch on. The trial and first paid year keep their earlier campaigns.
+BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID = ''
+BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID = ''
+BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID = ''
+BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID = ''
 
 # ============================================================
 # SSP Essentials Braze Campaign Settings
