@@ -569,18 +569,6 @@ def send_paid_subscription_renewal_notice_email_task(checkout_intent_id: int, in
     )
 
 
-def _format_price_per_license(invoice):
-    """
-    The price per license an invoice charges for the subscription's term: its term line's amount less that line's
-    discounts, so a coupon shows in it as it does in the invoice total. None without a term line or quantity.
-    """
-    line = get_subscription_term_line(invoice)
-    if not line or not line.get('quantity'):
-        return None
-    discount = sum(discount_amount['amount'] for discount_amount in line.get('discount_amounts') or [])
-    return format_cents_for_user_display(round((line['amount'] - discount) / line['quantity']))
-
-
 def _format_payment_method(payment_method):
     """
     Describe a Stripe PaymentMethod for an email, e.g. "Visa ending in 4242" or "Bank account ending in 6789" (the
@@ -681,18 +669,18 @@ def _format_braze_date(timestamp, offset=None):
     return format_datetime_obj(date, output_pattern=BRAZE_DATE_FORMAT_2)
 
 
-def _next_renewal_properties(subscription, first_item, upcoming_invoice):
+def _next_renewal_properties(subscription, first_item, renewal_amount):
     """
     The trigger properties of an email about a subscription's next renewal: its date, the term it starts, the
-    licenses, what Stripe will charge (``upcoming_invoice``, Stripe's preview of the renewal invoice: licenses x
-    price, less any coupon, plus pending invoice items) and the payment method it will be charged to.
+    licenses, ``renewal_amount`` (already formatted, since each email's ticket defines it) and the payment method it
+    will be charged to.
     """
     renewal_timestamp = first_item['current_period_end']
     return {
         'renewal_date': _format_braze_date(renewal_timestamp),
         'new_term_end_date': _format_braze_date(renewal_timestamp, offset=relativedelta(years=1)),
         'license_count': first_item.get('quantity'),
-        'renewal_amount': format_cents_for_user_display(upcoming_invoice['amount_due']),
+        'renewal_amount': renewal_amount,
         'payment_method': _get_renewal_payment_method_display(subscription),
     }
 
@@ -730,12 +718,15 @@ def send_renewal_reminder_email_task(
             datetime_from_timestamp(expected_period_end),
         )
         return
+    # What Stripe will charge: its preview of the renewal invoice (licenses x price, less any coupon, plus pending
+    # invoice items).
+    upcoming_invoice = get_upcoming_invoice(subscription['customer'], stripe_subscription_id)
     _send_paid_lifecycle_campaign(
         checkout_intent_id,
         email_type,
         f'{email_type.replace("_", " ")} email',
         **_next_renewal_properties(
-            subscription, first_item, get_upcoming_invoice(subscription['customer'], stripe_subscription_id),
+            subscription, first_item, format_cents_for_user_display(upcoming_invoice['amount_due']),
         ),
     )
 
@@ -788,7 +779,7 @@ def send_renewal_cancellation_confirmation_email_task(
         'renewal_cancellation_confirmation',
         'renewal cancellation confirmation email',
         cancellation_date=_format_braze_date(canceled_at_timestamp),
-        period_end_date=_format_braze_date(ends_at),
+        access_end_date=_format_braze_date(ends_at),
         license_count=first_item.get('quantity'),
         renewal_amount=_format_list_price_renewal_amount(first_item),
     )
@@ -804,7 +795,8 @@ def send_renewal_reinstatement_email_task(
     amount. A first paid year gets ``send_paid_reinstatement_email_task`` instead.
 
     The subscription is read again from Stripe, so nothing is sent if it was canceled again, or stopped being
-    active, after this was queued.
+    active, after this was queued. The renewal amount is the licenses at the plan's Stripe Price, as the cancellation
+    email gives it (ENT-11275, ENT-12496), so one subscription's two emails agree.
 
     Args:
         checkout_intent_id (int): ID of the CheckoutIntent record
@@ -814,17 +806,12 @@ def send_renewal_reinstatement_email_task(
     subscription, first_item = _get_renewing_subscription(stripe_subscription_id, 'Renewal reinstatement email')
     if not subscription:
         return
-    # Not get_upcoming_invoice: its 60-second cache could hide a seat or coupon change made just before reinstating.
-    upcoming_invoice = stripe.Invoice.create_preview(
-        customer=subscription['customer'], subscription=stripe_subscription_id,
-    ).to_dict()
     _send_paid_lifecycle_campaign(
         checkout_intent_id,
         'renewal_reinstatement',
         'renewal reinstatement email',
         reinstatement_date=_format_braze_date(reinstated_at_timestamp),
-        price_per_license=_format_price_per_license(upcoming_invoice),
-        **_next_renewal_properties(subscription, first_item, upcoming_invoice),
+        **_next_renewal_properties(subscription, first_item, _format_list_price_renewal_amount(first_item)),
     )
 
 
@@ -912,7 +899,7 @@ def send_renewal_failed_payment_email_task(self, checkout_intent_id: int, stripe
         grace_end_date=_format_braze_date(renewal_period_start, offset=ANNUAL_RENEWAL_GRACE_PERIOD),
         new_term_end_date=_format_braze_date(first_item.get('current_period_end')),
         license_count=first_item.get('quantity'),
-        amount_due=format_cents_for_user_display(amount_due) if amount_due is not None else None,
+        renewal_amount=format_cents_for_user_display(amount_due) if amount_due is not None else None,
         invoice_url=latest_invoice.get('hosted_invoice_url'),
         payment_method=_get_renewal_payment_method_display(subscription),
     )
@@ -950,8 +937,7 @@ def send_renewal_receipt_email_task(checkout_intent_id: int, invoice_data: dict)
         new_term_end_date=_format_braze_date(period.get('end')),
         payment_date=_format_braze_date((invoice_data.get('status_transitions') or {}).get('paid_at')),
         license_count=term_line.get('quantity'),
-        amount_paid=format_cents_for_user_display(amount_paid) if amount_paid is not None else None,
-        price_per_license=_format_price_per_license(invoice_data),
+        renewal_amount=format_cents_for_user_display(amount_paid) if amount_paid is not None else None,
         payment_method=_get_invoice_payment_method_display(invoice_data['id']),
         invoice_number=invoice_data.get('number'),
         invoice_url=invoice_data.get('hosted_invoice_url'),

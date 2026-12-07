@@ -24,7 +24,6 @@ from enterprise_access.apps.customer_billing.models import (
     StripeEventData,
     StripeEventSummary
 )
-from enterprise_access.apps.customer_billing.stripe_api import get_upcoming_invoice
 from enterprise_access.apps.customer_billing.tasks import (
     RENEWAL_GRACE_PERIOD_WAIT_RETRIES,
     RENEWAL_GRACE_PERIOD_WAIT_SECONDS,
@@ -906,18 +905,21 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
 
         props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID)
         self.assertEqual(props['cancellation_date'], 'Jun 15, 2026')
-        self.assertEqual(props['period_end_date'], 'Jan 01, 2027')
+        self.assertEqual(props['access_end_date'], 'Jan 01, 2027')
+        self.assertNotIn('period_end_date', props)
         self.assertEqual(props['license_count'], 10)
         self.assertEqual(props['renewal_amount'], '$12,000.00 USD')
         self.assertEqual(props['product_type'], 'teams')
         self.mock_get_subscription.assert_called_once_with('sub_test')
 
-    @ddt.data(
-        # A tiered Price has no unit amount.
+    # Subscription items the renewal amount can't be priced from: a tiered Price has no unit amount.
+    UNPRICED_ITEMS = (
         {'quantity': 10, 'price': {'unit_amount': None}},
         {'quantity': 10},
         {'price': {'unit_amount': 120000}},
     )
+
+    @ddt.data(*UNPRICED_ITEMS)
     def test_cancellation_confirmation_omits_a_renewal_amount_it_cannot_price(self, item):
         """Without a per-license price or a license count, the email is sent without the renewal amount."""
         self.mock_get_subscription.return_value = self._subscription(
@@ -928,7 +930,7 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
 
         props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID)
         self.assertNotIn('renewal_amount', props)
-        self.assertEqual(props['period_end_date'], 'Jan 01, 2027')
+        self.assertEqual(props['access_end_date'], 'Jan 01, 2027')
 
     @ddt.data(
         # Reinstated before the email was sent.
@@ -945,8 +947,8 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
 
     def test_reinstatement_gives_the_next_renewal(self):
         """
-        The renewal reinstatement email says when the admin reinstated, and gives the next renewal date and what
-        Stripe will charge then.
+        The renewal reinstatement email says when the admin reinstated, and gives the next renewal date and its
+        amount: the licenses at the plan's Stripe Price (ENT-12496).
         """
         self.mock_get_subscription.return_value = self._subscription()
 
@@ -957,32 +959,43 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         self.assertEqual(props['renewal_date'], 'Jan 01, 2027')
         self.assertEqual(props['new_term_end_date'], 'Jan 01, 2028')
         self.assertEqual(props['license_count'], 10)
-        # The preview's amount due, with the $50 adjustment; the price per license is the term line's alone.
-        self.assertEqual(props['renewal_amount'], '$10,850.00 USD')
-        self.assertEqual(props['price_per_license'], '$1,080.00 USD')
+        self.assertEqual(props['renewal_amount'], '$12,000.00 USD')
         self.assertEqual(props['payment_method'], 'Visa ending in 1234')
-        self.mock_create_preview.assert_called_once_with(customer='cus_test', subscription='sub_test')
+        # Not in ENT-12496 or its Figma.
+        self.assertNotIn('price_per_license', props)
+        self.mock_get_subscription.assert_called_once_with('sub_test')
 
-    def test_reinstatement_reads_the_renewal_amount_uncached(self):
+    def test_reinstatement_gives_the_cancellation_email_renewal_amount(self):
         """
-        The renewal amount comes from Stripe, not get_upcoming_invoice's 60-second cache, so a seat or coupon change
-        made just before reinstating shows in the email.
+        One subscription's cancellation and reinstatement emails give the same renewal amount, the licenses at the
+        plan's Stripe Price, as ENT-11275 and ENT-12496 both define it: not Stripe's preview, which takes off the
+        coupon in this test's fixture and adds its $50 adjustment.
         """
-        # Previewed before the change (e.g. by the billing page), so the cache holds the old invoice.
-        get_upcoming_invoice('cus_test', 'sub_test')
-        # The admin drops to 5 licenses at $1,000 each.
-        self.mock_create_preview.return_value = stripe.Invoice.construct_from({
-            'amount_due': 500000, 'lines': {'data': [{
-                'parent': {'type': SUBSCRIPTION_ITEM_TYPE, 'subscription_item_details': {'proration': False}},
-                'amount': 500000, 'quantity': 5,
-            }]},
-        }, stripe.api_key)
+        self.mock_get_subscription.return_value = self._subscription(cancel_at=RENEWS_AT)
+        send_renewal_cancellation_confirmation_email_task(self.checkout_intent.id, 'sub_test', self.CANCELED_AT)
+        canceled = self._sent_properties(settings.BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID)
+        self.send_message.reset_mock()
+
+        self.mock_get_subscription.return_value = self._subscription()
+        send_renewal_reinstatement_email_task(self.checkout_intent.id, 'sub_test', self.REINSTATED_AT)
+        reinstated = self._sent_properties(settings.BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID)
+
+        self.assertEqual(reinstated['renewal_amount'], '$12,000.00 USD')
+        self.assertEqual(reinstated['renewal_amount'], canceled['renewal_amount'])
+        self.mock_create_preview.assert_not_called()
+
+    @ddt.data(*UNPRICED_ITEMS)
+    def test_reinstatement_omits_a_renewal_amount_it_cannot_price(self, item):
+        """Without a per-license price or a license count, the email is sent without the renewal amount."""
+        self.mock_get_subscription.return_value = self._subscription(items={'data': [{
+            'current_period_start': RENEWED_AT, 'current_period_end': RENEWS_AT, **item,
+        }]})
 
         send_renewal_reinstatement_email_task(self.checkout_intent.id, 'sub_test', self.REINSTATED_AT)
 
         props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID)
-        self.assertEqual(props['renewal_amount'], '$5,000.00 USD')
-        self.assertEqual(props['price_per_license'], '$1,000.00 USD')
+        self.assertNotIn('renewal_amount', props)
+        self.assertEqual(props['renewal_date'], 'Jan 01, 2027')
 
     @ddt.data(
         # Canceled again before the email was sent.
@@ -1047,7 +1060,8 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         self.assertEqual(props['grace_end_date'], 'Jan 08, 2026')
         self.assertEqual(props['new_term_end_date'], 'Jan 01, 2027')
         self.assertEqual(props['license_count'], 10)
-        self.assertEqual(props['amount_due'], '$10,800.00 USD')
+        self.assertEqual(props['renewal_amount'], '$10,800.00 USD')
+        self.assertNotIn('amount_due', props)
         self.assertEqual(props['invoice_url'], 'https://invoice.stripe.com/i/renewal')
         self.assertEqual(props['payment_method'], 'Visa ending in 1234')
         self.mock_get_subscription.assert_called_once_with('sub_test', expand=['latest_invoice'])
@@ -1060,15 +1074,15 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         ({'amount_remaining': None}, '$10,800.00 USD'),
     )
     @ddt.unpack
-    def test_failed_payment_gives_what_is_left_to_pay(self, invoice, amount_due):
-        """The failed payment email's amount due is what the admin still has to pay on the renewal invoice."""
+    def test_failed_payment_gives_what_is_left_to_pay(self, invoice, renewal_amount):
+        """The failed payment email's renewal amount is what the admin still has to pay on the renewal invoice."""
         self.mock_get_subscription.return_value = self._past_due_subscription(invoice=invoice)
         self._start_grace_period()
 
         self._run_failed_payment_task()
 
         props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID)
-        self.assertEqual(props['amount_due'], amount_due)
+        self.assertEqual(props['renewal_amount'], renewal_amount)
 
     @ddt.data('active', 'canceled')
     def test_failed_payment_not_sent_once_paid_or_ended(self, status):
@@ -1201,8 +1215,10 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         self.assertEqual(props['new_term_end_date'], 'Jan 01, 2027')
         self.assertEqual(props['payment_date'], 'Jan 05, 2026')
         self.assertEqual(props['license_count'], 10)
-        self.assertEqual(props['amount_paid'], '$10,850.00 USD')
-        self.assertEqual(props['price_per_license'], '$1,080.00 USD')
+        self.assertEqual(props['renewal_amount'], '$10,850.00 USD')
+        self.assertNotIn('amount_paid', props)
+        # Not in ENT-12495, and this campaign doesn't extend the first paid year's payment receipt.
+        self.assertNotIn('price_per_license', props)
         self.assertEqual(props['payment_method'], 'Visa ending in 1234')
         self.assertEqual(props['invoice_number'], 'TEST-0002')
         self.assertEqual(props['invoice_url'], 'https://invoice.stripe.com/i/renewal')
@@ -1257,7 +1273,7 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
 
         props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID)
         self.assertNotIn('payment_method', props)
-        self.assertEqual(props['amount_paid'], '$10,850.00 USD')
+        self.assertEqual(props['renewal_amount'], '$10,850.00 USD')
 
     @ddt.data(
         (send_renewal_cancellation_confirmation_email_task, ('sub_test', CANCELED_AT)),

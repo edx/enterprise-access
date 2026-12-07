@@ -285,8 +285,7 @@ copy can be stale, and the task runs later.
 
 The `@stripe_cache()` getters (`get_stripe_subscription`, `get_upcoming_invoice`, ...) return a copy up to 60s
 (`DEFAULT_STRIPE_CACHE_TIMEOUT`) old, so for a check like "is this still active?" call `stripe.<Resource>.retrieve`
-directly (see the cancel endpoint, and `_get_renewing_subscription` and the reinstatement email's
-`stripe.Invoice.create_preview` in `customer_billing/tasks.py`). The key holds
+directly (see the cancel endpoint, and `_get_renewing_subscription` in `customer_billing/tasks.py`). The key holds
 every argument (`stripe_<function>_<first>:<rest>`), so each of a customer's subscriptions gets its own upcoming
 invoice; a one-argument key stays `stripe_<function>_<id>`, which the billing views rebuild to drop a cached customer.
 In tests, patch the getter, or patch the `stripe.<Resource>` call to return a real object built with
