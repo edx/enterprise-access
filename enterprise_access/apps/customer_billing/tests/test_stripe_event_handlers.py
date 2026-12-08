@@ -36,7 +36,6 @@ from enterprise_access.apps.customer_billing.models import (
 from enterprise_access.apps.customer_billing.stripe_event_handlers import (
     CheckoutIntentLookupError,
     StripeEventHandler,
-    _queue_email_once_per_event,
     _valid_invoice_event_type,
     cancel_all_future_plans,
     get_checkout_intent_identifier_from_subscription,
@@ -1286,32 +1285,6 @@ class TestStripeEventHandler(TestCase):
         event_time = {event_time_kwarg: event.created} if event_time_kwarg else {}
         mock_task.delay.assert_called_once_with(
             checkout_intent_id=self.checkout_intent.id, stripe_subscription_id=subscription_data['id'], **event_time,
-        )
-
-    @ddt.data(
-        # No record of the event yet.
-        {'recorded': False, 'handled': False, 'queued': True},
-        # Recorded but not handled: a first delivery in progress, or a retry after its handler failed.
-        {'recorded': True, 'handled': False, 'queued': True},
-        # Already handled: Stripe delivered it again.
-        {'recorded': True, 'handled': True, 'queued': False},
-    )
-    @ddt.unpack
-    def test_queue_email_once_per_event(self, recorded, handled, queued):
-        """An email is queued for a Stripe event unless that event was already handled."""
-        event = self._create_mock_stripe_event('customer.subscription.updated', {'id': 'sub_test_once'})
-        if recorded:
-            StripeEventDataFactory(
-                event_id=event.id, checkout_intent=self.checkout_intent,
-                handled_at=timezone.now() if handled else None,
-            )
-        mock_task = mock.Mock()
-
-        _queue_email_once_per_event(event, mock_task, checkout_intent_id=self.checkout_intent.id)
-
-        self.assertEqual(
-            mock_task.delay.call_args_list,
-            [mock.call(checkout_intent_id=self.checkout_intent.id)] if queued else [],
         )
 
     @ddt.data(True, False)

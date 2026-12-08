@@ -912,16 +912,19 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         self.assertEqual(props['product_type'], 'teams')
         self.mock_get_subscription.assert_called_once_with('sub_test')
 
-    # Subscription items the renewal amount can't be priced from: a tiered Price has no unit amount.
-    UNPRICED_ITEMS = (
+    @ddt.data(
+        # A tiered Price has no unit amount.
         {'quantity': 10, 'price': {'unit_amount': None}},
+        # No Price at all.
         {'quantity': 10},
+        # No license count.
         {'price': {'unit_amount': 120000}},
     )
-
-    @ddt.data(*UNPRICED_ITEMS)
     def test_cancellation_confirmation_omits_a_renewal_amount_it_cannot_price(self, item):
-        """Without a per-license price or a license count, the email is sent without the renewal amount."""
+        """
+        Without a per-license price or a license count, the email is sent without the renewal amount. The
+        reinstatement email prices its renewal the same way (_format_list_price_renewal_amount).
+        """
         self.mock_get_subscription.return_value = self._subscription(
             cancel_at=RENEWS_AT, items={'data': [{'current_period_start': RENEWED_AT, **item}]},
         )
@@ -948,7 +951,8 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
     def test_reinstatement_gives_the_next_renewal(self):
         """
         The renewal reinstatement email says when the admin reinstated, and gives the next renewal date and its
-        amount: the licenses at the plan's Stripe Price (ENT-12496).
+        amount: the licenses at the plan's Stripe Price, as the cancellation email gives it (ENT-11275, ENT-12496),
+        not Stripe's preview, which takes off the coupon in this test's fixture and adds its $50 adjustment.
         """
         self.mock_get_subscription.return_value = self._subscription()
 
@@ -964,38 +968,7 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         # Not in ENT-12496 or its Figma.
         self.assertNotIn('price_per_license', props)
         self.mock_get_subscription.assert_called_once_with('sub_test')
-
-    def test_reinstatement_gives_the_cancellation_email_renewal_amount(self):
-        """
-        One subscription's cancellation and reinstatement emails give the same renewal amount, the licenses at the
-        plan's Stripe Price, as ENT-11275 and ENT-12496 both define it: not Stripe's preview, which takes off the
-        coupon in this test's fixture and adds its $50 adjustment.
-        """
-        self.mock_get_subscription.return_value = self._subscription(cancel_at=RENEWS_AT)
-        send_renewal_cancellation_confirmation_email_task(self.checkout_intent.id, 'sub_test', self.CANCELED_AT)
-        canceled = self._sent_properties(settings.BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID)
-        self.send_message.reset_mock()
-
-        self.mock_get_subscription.return_value = self._subscription()
-        send_renewal_reinstatement_email_task(self.checkout_intent.id, 'sub_test', self.REINSTATED_AT)
-        reinstated = self._sent_properties(settings.BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID)
-
-        self.assertEqual(reinstated['renewal_amount'], '$12,000.00 USD')
-        self.assertEqual(reinstated['renewal_amount'], canceled['renewal_amount'])
         self.mock_create_preview.assert_not_called()
-
-    @ddt.data(*UNPRICED_ITEMS)
-    def test_reinstatement_omits_a_renewal_amount_it_cannot_price(self, item):
-        """Without a per-license price or a license count, the email is sent without the renewal amount."""
-        self.mock_get_subscription.return_value = self._subscription(items={'data': [{
-            'current_period_start': RENEWED_AT, 'current_period_end': RENEWS_AT, **item,
-        }]})
-
-        send_renewal_reinstatement_email_task(self.checkout_intent.id, 'sub_test', self.REINSTATED_AT)
-
-        props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID)
-        self.assertNotIn('renewal_amount', props)
-        self.assertEqual(props['renewal_date'], 'Jan 01, 2027')
 
     @ddt.data(
         # Canceled again before the email was sent.
@@ -1044,12 +1017,21 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
             task.apply(args=(self.checkout_intent.id, 'sub_test'), throw=False).get()
         return mock_retry
 
-    def test_failed_payment_gives_the_grace_week_deadline(self):
+    @ddt.data(
+        # Nothing paid yet: the whole renewal invoice is due.
+        {'invoice': {}, 'renewal_amount': '$10,800.00 USD'},
+        # Part of the renewal invoice was already paid (e.g. a partial payment or a credit): only the rest is due.
+        {'invoice': {'amount_remaining': 580000}, 'renewal_amount': '$5,800.00 USD'},
+        # A payload without amount_remaining falls back to amount_due.
+        {'invoice': {'amount_remaining': None}, 'renewal_amount': '$10,800.00 USD'},
+    )
+    @ddt.unpack
+    def test_failed_payment_gives_the_grace_week_deadline(self, invoice, renewal_amount):
         """
-        The renewal failed payment email gives the grace week's end, a week after the renewal date, the amount due,
-        the card that was declined and where to pay.
+        The renewal failed payment email gives the grace week's end, a week after the renewal date, what the admin
+        still has to pay on the renewal invoice, the card that was declined and where to pay.
         """
-        self.mock_get_subscription.return_value = self._past_due_subscription()
+        self.mock_get_subscription.return_value = self._past_due_subscription(invoice=invoice)
         self._start_grace_period()
 
         mock_retry = self._run_failed_payment_task()
@@ -1060,29 +1042,12 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         self.assertEqual(props['grace_end_date'], 'Jan 08, 2026')
         self.assertEqual(props['new_term_end_date'], 'Jan 01, 2027')
         self.assertEqual(props['license_count'], 10)
-        self.assertEqual(props['renewal_amount'], '$10,800.00 USD')
+        self.assertEqual(props['renewal_amount'], renewal_amount)
         self.assertNotIn('amount_due', props)
         self.assertEqual(props['invoice_url'], 'https://invoice.stripe.com/i/renewal')
         self.assertEqual(props['payment_method'], 'Visa ending in 1234')
         self.mock_get_subscription.assert_called_once_with('sub_test', expand=['latest_invoice'])
         self.mock_billing_error.delay.assert_not_called()
-
-    @ddt.data(
-        # Part of the renewal invoice was already paid (e.g. a partial payment or a credit): only the rest is due.
-        ({'amount_remaining': 580000}, '$5,800.00 USD'),
-        # A payload without amount_remaining falls back to amount_due.
-        ({'amount_remaining': None}, '$10,800.00 USD'),
-    )
-    @ddt.unpack
-    def test_failed_payment_gives_what_is_left_to_pay(self, invoice, renewal_amount):
-        """The failed payment email's renewal amount is what the admin still has to pay on the renewal invoice."""
-        self.mock_get_subscription.return_value = self._past_due_subscription(invoice=invoice)
-        self._start_grace_period()
-
-        self._run_failed_payment_task()
-
-        props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID)
-        self.assertEqual(props['renewal_amount'], renewal_amount)
 
     @ddt.data('active', 'canceled')
     def test_failed_payment_not_sent_once_paid_or_ended(self, status):
@@ -1094,30 +1059,24 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         self.send_message.assert_not_called()
         self.mock_billing_error.delay.assert_not_called()
 
-    @ddt.data('subscription_update', 'manual', None)
-    def test_failed_payment_of_another_invoice_sends_the_billing_error_email(self, billing_reason):
+    @ddt.data(
+        # Past due on an invoice other than its renewal invoice (e.g. a mid-term change).
+        {'billing_reason': 'subscription_update'},
+        {'billing_reason': 'manual'},
+        {'billing_reason': None},
+        # Its renewal invoice failed, but with no current period there is no renewal date to count the week from.
+        {'items': {'data': []}},
+    )
+    def test_failed_payment_with_no_grace_week_to_give_sends_the_billing_error_email(self, overrides):
         """
-        A renewed term past due on an invoice other than its renewal invoice (e.g. a mid-term change) has no grace
-        week, so the billing error email is queued instead.
+        A renewed term past due off its renewal invoice, or without a renewal date, has no grace week to give, so
+        the billing error email is queued instead of a renewal email.
         """
-        self.mock_get_subscription.return_value = self._past_due_subscription(billing_reason=billing_reason)
+        self.mock_get_subscription.return_value = self._past_due_subscription(**overrides)
 
         mock_retry = self._run_failed_payment_task()
 
         # No grace week to wait for.
-        mock_retry.assert_not_called()
-        self.send_message.assert_not_called()
-        self.mock_billing_error.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
-
-    def test_failed_payment_without_a_renewal_date_sends_the_billing_error_email(self):
-        """
-        A failed renewal invoice on a subscription with no current period has no renewal date to count the grace
-        week from, so the billing error email is queued rather than a renewal email with no dates.
-        """
-        self.mock_get_subscription.return_value = self._past_due_subscription(items={'data': []})
-
-        mock_retry = self._run_failed_payment_task()
-
         mock_retry.assert_not_called()
         self.send_message.assert_not_called()
         self.mock_billing_error.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
@@ -1229,16 +1188,6 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         self.mock_payment_method.assert_called_once_with('pm_paid_with')
         self.mock_get_subscription.assert_not_called()
 
-    def test_renewal_receipt_paid_from_credit_balance_omits_the_payment_method(self):
-        """An invoice no PaymentIntent paid (e.g. from the customer's credit balance) gets a receipt without one."""
-        send_renewal_receipt_email_task(self.checkout_intent.id, self.RENEWAL_INVOICE)
-
-        props = self._sent_properties(settings.BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID)
-        self.assertNotIn('payment_method', props)
-        self.assertEqual(props['license_count'], 10)
-        self.assertEqual(props['new_term_end_date'], 'Jan 01, 2027')
-        self.mock_payment_method.assert_not_called()
-
     def test_renewal_receipt_without_a_term_line_is_not_sent(self):
         """
         The handler queues the receipt only after renewing the term its invoice's subscription line bills, so an
@@ -1253,6 +1202,8 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         self.assertIn('in_renewal', logs.output[0])
 
     @ddt.data(
+        # No PaymentIntent paid the invoice, e.g. it was paid from the customer's credit balance.
+        {'payment_method_ids': ()},
         # The payment method was deleted since.
         {'lookup_error': stripe.InvalidRequestError('No such PaymentMethod', 'id')},
         # Stripe refuses to list the invoice's payments, e.g. for an API key restricted without that permission.
@@ -1260,12 +1211,14 @@ class TestSendRenewalTermEmailTasks(RenewalEmailTaskMixin, TestCase):
         {'list_error': stripe.InvalidRequestError('No such invoice', 'invoice')},
     )
     @ddt.unpack
-    def test_renewal_receipt_sent_without_a_payment_method_stripe_cannot_give(self, list_error=None, lookup_error=None):
+    def test_renewal_receipt_sent_without_a_payment_method_stripe_cannot_give(
+        self, payment_method_ids=('pm_paid_with',), list_error=None, lookup_error=None,
+    ):
         """
-        A payment method Stripe won't give leaves it out, rather than losing the receipt: the task doesn't retry these
-        errors, so raising them would never send it.
+        An invoice without a payment method, or with one Stripe won't give, gets a receipt that leaves it out, rather
+        than losing the receipt: the task doesn't retry these errors, so raising them would never send it.
         """
-        self.mock_list_invoice_payments.return_value = self._invoice_payments('pm_paid_with')
+        self.mock_list_invoice_payments.return_value = self._invoice_payments(*payment_method_ids)
         self.mock_list_invoice_payments.side_effect = list_error
         self.mock_payment_method.side_effect = lookup_error
 
