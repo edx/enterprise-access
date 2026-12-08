@@ -243,7 +243,8 @@ days, so a handler needs no outbox of its own to survive a broker outage: let `.
 
 Every redelivery runs the handler again, so for a task that must run once per Stripe event:
 
-- skip queuing it when the event's `StripeEventData.handled_at` is set (`_queue_checkout_segment_event`);
+- skip queuing it when the event's `StripeEventData.handled_at` is set: check `_event_already_handled(event)`, as
+  `_queue_checkout_segment_event` and `_queue_email_once_per_event` do, rather than repeating the query;
 - queue it as the handler's **last** step, after any work that can raise (license-manager calls, a missing renewal
   raised on purpose to make Stripe retry). A handler that keeps failing is never marked handled, so a task queued
   before that work would be queued on every redelivery, for longer than e.g. Segment de-duplicates a `messageId`.
@@ -284,10 +285,10 @@ copy can be stale, and the task runs later.
 
 The `@stripe_cache()` getters (`get_stripe_subscription`, `get_upcoming_invoice`, ...) return a copy up to 60s
 (`DEFAULT_STRIPE_CACHE_TIMEOUT`) old, so for a check like "is this still active?" call `stripe.<Resource>.retrieve`
-directly (see the cancel endpoint and `send_renewal_reminder_email_task`). The key holds every argument
-(`stripe_<function>_<first>:<rest>`), so each of a customer's subscriptions gets its own upcoming invoice; a
-one-argument key stays `stripe_<function>_<id>`, which the billing views rebuild to drop a cached customer. In tests,
-patch the getter, or patch the `stripe.<Resource>` call to return a real object built with
+directly (see the cancel endpoint, and `_get_renewing_subscription` in `customer_billing/tasks.py`). The key holds
+every argument (`stripe_<function>_<first>:<rest>`), so each of a customer's subscriptions gets its own upcoming
+invoice; a one-argument key stays `stripe_<function>_<id>`, which the billing views rebuild to drop a cached customer.
+In tests, patch the getter, or patch the `stripe.<Resource>` call to return a real object built with
 `stripe.<Resource>.construct_from(data, stripe.api_key)`, not a plain dict. A dict has `.get` where a `StripeObject`
 doesn't, so it hides that bug, and it has no `.to_dict()`. Clear `TieredCache` before and after.
 
@@ -325,6 +326,35 @@ before `transaction.atomic()` opens, so the lock is never held across a network 
 - **Testing:** under `TestCase`, `connection.in_atomic_block` is always `True`; use a `TransactionTestCase` and record
   `connection.in_atomic_block` from the mocked client to prove the call happened outside the block. Example:
   `customer_billing/top_up_fulfillment.py`, `docs/references/learner_credit_top_ups.md`.
+
+### 33. Waffle switches in tests: clear the request cache before relying on a class-level override
+
+`WaffleSwitch.is_enabled()` caches each switch's value in the `RequestCache`, and nothing clears it between tests.
+`override_waffle_switch` as a **context manager** writes its value into that cache (and leaves it there on exit);
+as a **class decorator** it only sets the switch in the database. So a test class decorated to turn a switch on
+reads a stale "off" if any earlier test read the switch while it was off, and fails only in some run orders.
+A class that relies on the decorator calls `RequestCache.clear_all_namespaces()` at the start of `setUp`, not only
+in a cleanup (see `TestAnnualRenewal`); a test that uses the context manager adds
+`self.addCleanup(RequestCache.clear_all_namespaces)`. In code, check a cheap pure condition before the switch
+(`is_renewed_term(...) and ssp_paid_renewal_enabled()`), so most events never read it.
+
+### 34. A task that waits for another webhook: bounded `self.retry(countdown=...)`, never `max_retries=`
+
+Stripe doesn't order webhook deliveries, so a task queued by one event can run before the handler of another has
+recorded what the task relies on (e.g. `invoice.payment_failed` setting `in_renewal_grace_period` after the
+`past_due` update queued the failed payment email). Bind the task (`bind=True`), check the stored state, and wait
+with `raise self.retry(countdown=...)` while `self.request.retries` is under a small constant; then fall back to
+what is true without that state (see `send_renewal_failed_payment_email_task`).
+
+- Don't pass `max_retries` to `self.retry`: Celery stores it on the shared task object as `override_max_retries`,
+  which then caps the autoretries (`LoggedTaskWithRetry.retry_kwargs`) of every later run of that task in the
+  worker. Keep the constant at most the task's `max_retries` (Celery's default, 3), or `self.retry` raises
+  `MaxRetriesExceededError` instead of reaching the fallback.
+- `self.request.retries` also counts autoretries of transient errors, so those shorten the wait. That is fine when
+  the fallback is safe.
+- In tests, `task.apply(args=..., throw=False)` runs the retries eagerly (without the countdown), so one test
+  drives the whole wait and fallback; wrap `retry` with `mock.patch.object(task, 'retry', wraps=task.retry)` to
+  assert the countdown.
 
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator

@@ -17,8 +17,14 @@ from enterprise_access.apps.customer_billing.utils import (
     get_campaign_id,
     get_default_ssp_price_lookup_key,
     get_product_type,
-    get_subscription_period
+    get_subscription_period,
+    is_renewed_term
 )
+
+# A subscription that started on 2025-12-18 with a 14-day trial, so its first paid year started on 2026-01-01.
+SUBSCRIPTION_START = 1766016000
+TRIAL_END = 1767225600
+ONE_YEAR = 365 * 24 * 3600
 
 
 class TestCustomerBillingUtils(TestCase):
@@ -184,6 +190,11 @@ class TestGetCampaignId(TestCase):
             ('trial_end_subscription_started', 'BRAZE_ENTERPRISE_PROVISION_TRIAL_END_SUBSCRIPTION_STARTED_CAMPAIGN'),
             ('billing_error', 'BRAZE_BILLING_ERROR_CAMPAIGN'),
             ('paid_cancellation', 'BRAZE_PAID_CANCELLATION_CAMPAIGN'),
+            # A renewed term's emails: one campaign per email, shared with Essentials.
+            ('renewal_cancellation_confirmation', 'BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID'),
+            ('renewal_failed_payment', 'BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID'),
+            ('renewal_receipt', 'BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID'),
+            ('renewal_reinstatement', 'BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID'),
         ]
         for email_type, settings_key in email_types:
             expected = getattr(settings, settings_key)
@@ -207,6 +218,11 @@ class TestGetCampaignId(TestCase):
             ('trial_end_subscription_started', 'BRAZE_ESSENTIALS_TRIAL_END_SUBSCRIPTION_STARTED_CAMPAIGN'),
             ('billing_error', 'BRAZE_ESSENTIALS_BILLING_ERROR_CAMPAIGN'),
             ('paid_cancellation', 'BRAZE_ESSENTIALS_PAID_CANCELLATION_CAMPAIGN'),
+            # A renewed term's emails: one campaign per email, shared with Teams.
+            ('renewal_cancellation_confirmation', 'BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID'),
+            ('renewal_failed_payment', 'BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID'),
+            ('renewal_receipt', 'BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID'),
+            ('renewal_reinstatement', 'BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID'),
         ]
         for email_type, settings_key in email_types:
             expected = getattr(settings, settings_key)
@@ -254,3 +270,38 @@ class TestGetCampaignId(TestCase):
         """ValueError should be raised when the resolved campaign setting is empty."""
         with self.assertRaises(ValueError):
             get_campaign_id('billing_error', None)
+
+
+@ddt.ddt
+class TestIsRenewedTerm(TestCase):
+    """Tests for is_renewed_term."""
+
+    @ddt.data(
+        # The trial: its period started with the subscription, before the trial ends.
+        {'period_start': SUBSCRIPTION_START, 'expected': False},
+        # The first paid year starts when the trial ends.
+        {'period_start': TRIAL_END, 'expected': False},
+        # Each renewal starts a later period: year 2, then year 3.
+        {'period_start': TRIAL_END + ONE_YEAR, 'expected': True},
+        {'period_start': TRIAL_END + 2 * ONE_YEAR, 'expected': True},
+        # Without a trial, the first paid year starts with the subscription and lasts until its first renewal.
+        {'period_start': SUBSCRIPTION_START, 'overrides': {'trial_end': None}, 'expected': False},
+        {'period_start': SUBSCRIPTION_START + ONE_YEAR, 'overrides': {'trial_end': None}, 'expected': True},
+        # Without its period or start, a subscription is not taken to be in a renewed term.
+        {'period_start': TRIAL_END + ONE_YEAR, 'overrides': {'items': {'data': []}}, 'expected': False},
+        {'period_start': TRIAL_END + ONE_YEAR, 'overrides': {'items': None}, 'expected': False},
+        {
+            'period_start': TRIAL_END + ONE_YEAR, 'overrides': {'trial_end': None, 'start_date': None},
+            'expected': False,
+        },
+    )
+    @ddt.unpack
+    def test_only_a_period_after_the_first_paid_year_is_renewed(self, period_start, expected, overrides=None):
+        """The trial and first paid year are not a renewed term; every later term is."""
+        subscription = {
+            'start_date': SUBSCRIPTION_START,
+            'trial_end': TRIAL_END,
+            'items': {'data': [{'current_period_start': period_start}]},
+            **(overrides or {}),
+        }
+        self.assertEqual(is_renewed_term(subscription), expected)
