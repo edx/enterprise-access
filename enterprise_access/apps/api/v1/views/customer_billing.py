@@ -822,6 +822,14 @@ class StripeEventSummaryViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
 
 BILLING_MANAGEMENT_API_TAG = 'Billing Management'
 
+# Subscription statuses whose default payment method Stripe still charges (canceled ones can't be modified).
+SUBSCRIPTION_STATUSES_CHARGEABLE = {
+    StripeSubscriptionStatus.TRIALING,
+    StripeSubscriptionStatus.ACTIVE,
+    StripeSubscriptionStatus.PAST_DUE,
+    StripeSubscriptionStatus.UNPAID,
+}
+
 
 class BillingManagementViewSet(viewsets.ViewSet):
     """
@@ -878,6 +886,59 @@ class BillingManagementViewSet(viewsets.ViewSet):
                 f'No checkout intent with stripe customer ID found for enterprise_uuid: {enterprise_uuid}'
             )
         return checkout_intent
+
+    def _use_payment_method_for_renewal(self, enterprise_uuid, stripe_customer_id, payment_method_id):
+        """
+        Make the enterprise's Stripe subscription charge ``payment_method_id``, and pay its unpaid renewal invoice.
+
+        A subscription created by checkout has its own ``default_payment_method``, which Stripe charges ahead of the
+        customer's default, so setting only the customer's default leaves a failed renewal retrying the declined
+        card. Only with ``ssp_paid_renewal`` on, since it changes how existing subscriptions are charged.
+
+        Paying the open invoice re-runs the existing webhooks safely: ``invoice.paid`` clears the renewal grace
+        period, and a repeated ``invoice.payment_failed`` keeps the same grace period (it saves only on a change).
+
+        Returns True if the open renewal invoice was paid, False if paying it failed (e.g. the card was declined),
+        or None if there was nothing to pay. Stripe errors updating the subscription itself are raised.
+        """
+        if not ssp_paid_renewal_enabled():
+            return None
+        checkout_intent = self._get_checkout_intent_for_enterprise(enterprise_uuid)
+        if not checkout_intent or checkout_intent.stripe_customer_id != stripe_customer_id:
+            return None
+        subscription_summary = StripeEventSummary.get_latest_for_checkout_intent(
+            checkout_intent=checkout_intent,
+            event_type__in=['customer.subscription.updated', 'customer.subscription.created'],
+        )
+        if (
+            not subscription_summary or
+            not subscription_summary.stripe_subscription_id or
+            subscription_summary.subscription_status not in SUBSCRIPTION_STATUSES_CHARGEABLE
+        ):
+            return None
+
+        subscription = stripe.Subscription.modify(
+            subscription_summary.stripe_subscription_id,
+            default_payment_method=payment_method_id,
+            expand=['latest_invoice'],
+        ).to_dict()
+        invoice = subscription.get('latest_invoice') or {}
+        if subscription.get('status') != StripeSubscriptionStatus.PAST_DUE or invoice.get('status') != 'open':
+            return None
+
+        try:
+            stripe.Invoice.pay(invoice['id'], payment_method=payment_method_id)
+        except stripe.error.StripeError as exc:
+            logger.warning(
+                'Paying open invoice %s for subscription %s with payment method %s failed: %s',
+                invoice['id'], subscription.get('id'), payment_method_id, exc,
+            )
+            return False
+        logger.info(
+            'Paid open invoice %s for subscription %s with new default payment method %s',
+            invoice['id'], subscription.get('id'), payment_method_id,
+        )
+        return True
 
     @staticmethod
     def _get_product_type_from_checkout_intent(checkout_intent):
@@ -1498,7 +1559,12 @@ class BillingManagementViewSet(viewsets.ViewSet):
         ],
         request=serializers.SetDefaultPaymentMethodRequestSerializer,
         responses={
-            status.HTTP_200_OK: OpenApiResponse(description='Payment method set as default successfully'),
+            status.HTTP_200_OK: OpenApiResponse(
+                description=(
+                    'Payment method set as default successfully. renewal_invoice_paid: true or false when an '
+                    'unpaid renewal invoice was charged to it (ssp_paid_renewal on), else null.'
+                ),
+            ),
             status.HTTP_400_BAD_REQUEST: OpenApiResponse(description='Missing or invalid enterprise_customer_uuid'),
             status.HTTP_403_FORBIDDEN: OpenApiResponse(description='Permission denied'),
             status.HTTP_404_NOT_FOUND: OpenApiResponse(
@@ -1525,6 +1591,8 @@ class BillingManagementViewSet(viewsets.ViewSet):
         2. Extract the Stripe customer ID from the CheckoutIntent
         3. Verify the payment method belongs to this customer
         4. Set it as the default payment method
+        5. With ssp_paid_renewal on, also set it on the subscription and pay an unpaid renewal invoice with it.
+           ``renewal_invoice_paid`` in the response is True or False if a payment was attempted, else null.
         """
         enterprise_uuid = request.query_params.get('enterprise_customer_uuid')
         if not enterprise_uuid:
@@ -1573,8 +1641,15 @@ class BillingManagementViewSet(viewsets.ViewSet):
                 'after setting default payment method'
             )
 
+            renewal_invoice_paid = self._use_payment_method_for_renewal(
+                enterprise_uuid, stripe_customer_id, payment_method_id,
+            )
+
             return Response(
-                {'message': 'Payment method set as default successfully'},
+                {
+                    'message': 'Payment method set as default successfully',
+                    'renewal_invoice_paid': renewal_invoice_paid,
+                },
                 status=status.HTTP_200_OK
             )
 
