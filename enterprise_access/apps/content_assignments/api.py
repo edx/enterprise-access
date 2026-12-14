@@ -1183,8 +1183,9 @@ def remind_assignments(
     the response because this function is meant to be idempotent.
 
     Allocated assignments with ``suppress_email`` set (the admin chose not to email the learner when assigning)
-    are skipped too: no reminder email is sent and the record is left untouched. They're returned separately,
-    not as non-remindable, because skipping them is expected rather than an error.
+    are skipped too: no reminder email is sent and the record is left untouched. They're returned under
+    ``email_suppressed``, not ``non_remindable``: a non-remindable assignment is an error the caller should
+    report, and skipping a suppressed one isn't.
 
 
     Args:

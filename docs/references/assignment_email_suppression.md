@@ -10,8 +10,10 @@ learner is sent a different link by hand and the automated assignment email woul
   (`_do_async_tasks_after_assignment_writes`).
 - **Admin reminders** (`remind` and `remind-all`) skip the assignment (ENT-11520). The choice is stored on the
   assignment as `LearnerContentAssignment.suppress_email`, and `remind_assignments()` leaves those assignments out:
-  no email, no state write, no audit action. It returns them under `email_suppressed`, not `non_remindable`, so
-  the endpoints still answer 200 / 202 for a selection that includes them.
+  no email, no state write, no audit action. It returns them under `email_suppressed`, not `non_remindable`,
+  because skipping a suppressed learner is expected, not an error. Nothing reads `email_suppressed` yet. See
+  [the remind views read the wrong key](#gotcha-the-remind-views-read-the-wrong-key) for why the split doesn't
+  change their status codes today.
 
 Forced redemption (`ForcedPolicyRedemption.force_redeem(suppress_assignment_email=...)`) passes the choice through
 the same path.
@@ -39,6 +41,18 @@ These emails still go out for an assignment allocated with `suppress_email`:
 
 The admin portal's learner status is also unaware of it: an allocated assignment with no `NOTIFIED` action shows
 as "notifying" (`AssignmentLearnerStates.NOTIFYING`), and a suppressed one never gets that action.
+
+## Gotcha: the remind views read the wrong key
+
+`remind` and `remind-all` (`api/v1/views/content_assignments/assignments_admin.py`) check
+`response.get('non_remindable_assignments')`, but `remind_assignments()` returns `non_remindable`. So both views
+answer 200 / 202 whatever the lists hold, and `remind` never returns the 422 its docstring promises for
+non-remindable (for example accepted) assignments. This predates ENT-11520.
+
+As a result, the view tests' 200 / 202 assertions don't show that suppressed assignments stay out of
+`non_remindable`. `test_remind_assignments_skips_email_suppressed_assignments` in
+`content_assignments/tests/test_api.py` checks that. The split will matter once the views read `non_remindable`:
+if suppressed assignments were in it, `remind-all` would answer 422 for any configuration that has one.
 
 ## Assignments allocated before the field existed
 

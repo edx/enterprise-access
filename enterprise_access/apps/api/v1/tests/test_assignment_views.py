@@ -897,7 +897,9 @@ class TestAdminAssignmentAuthorizedCRUD(CRUDViewTestMixin, APITest):
     def test_remind_skips_email_suppressed_assignment(self):
         """
         Reminding a selection of learners that includes one assigned with ``suppress_email`` reminds the others,
-        sends nothing to that learner, and still succeeds.
+        sends nothing to that learner, and still succeeds. The status code doesn't show that the suppressed
+        assignment stayed out of ``non_remindable``: content_assignments'
+        ``test_remind_assignments_skips_email_suppressed_assignments`` checks that.
         """
         self.set_jwt_cookie([
             {'system_wide_role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': str(TEST_ENTERPRISE_UUID)}
@@ -1445,7 +1447,9 @@ class TestRemindAllCancelAll(CRUDViewTestMixin, APITest):
     def test_remind_all_skips_email_suppressed_assignments(self):
         """
         Remind-all doesn't email learners whose assignment was made with ``suppress_email``,
-        and still succeeds for the rest.
+        and still succeeds for the rest. The status code doesn't show that the suppressed assignment stayed out of
+        ``non_remindable``: content_assignments' ``test_remind_assignments_skips_email_suppressed_assignments``
+        checks that.
         """
         self.set_jwt_cookie([
             {'system_wide_role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': str(TEST_ENTERPRISE_UUID)},
