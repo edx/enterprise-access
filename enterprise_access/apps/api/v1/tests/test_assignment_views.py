@@ -894,6 +894,41 @@ class TestAdminAssignmentAuthorizedCRUD(CRUDViewTestMixin, APITest):
         # Verify the API response (one of the uuid's cannot be found)
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
 
+    def test_remind_skips_email_suppressed_assignment(self):
+        """
+        Reminding a selection of learners that includes one assigned with ``suppress_email`` reminds the others,
+        sends nothing to that learner, and still succeeds.
+        """
+        self.set_jwt_cookie([
+            {'system_wide_role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': str(TEST_ENTERPRISE_UUID)}
+        ])
+        suppressed_assignment = LearnerContentAssignmentFactory(
+            state=LearnerContentAssignmentStateChoices.ALLOCATED,
+            transaction_uuid=None,
+            assignment_configuration=self.assignment_configuration,
+            suppress_email=True,
+        )
+        remind_url = reverse(
+            'api:v1:admin-assignments-remind',
+            kwargs={'assignment_configuration_uuid': str(TEST_ASSIGNMENT_CONFIG_UUID)},
+        )
+        query_params = {
+            'assignment_uuids': [str(self.assignment_allocated_post_link.uuid), str(suppressed_assignment.uuid)],
+        }
+
+        with mock.patch(
+            'enterprise_access.apps.content_assignments.api.send_reminder_email_for_pending_assignment'
+        ) as mock_remind_task:
+            response = self.client.post(remind_url, query_params)
+            mock_remind_task.delay.assert_called_once_with(
+                self.assignment_allocated_post_link.uuid,
+                actor_lms_user_id=self.user.lms_user_id,
+                actor_type=AssignmentActorTypes.ADMIN,
+                source=AssignmentSources.API,
+            )
+
+        assert response.status_code == status.HTTP_200_OK
+
     @mock.patch('enterprise_access.apps.content_assignments.tasks.send_cancel_email_for_pending_assignment')
     def test_cancel(self, mock_send_cancel_email):
         """
@@ -1406,6 +1441,46 @@ class TestRemindAllCancelAll(CRUDViewTestMixin, APITest):
         for assignment in (assignment_1, assignment_2):
             assignment.refresh_from_db()
             self.assertEqual(assignment.state, LearnerContentAssignmentStateChoices.ALLOCATED)
+
+    def test_remind_all_skips_email_suppressed_assignments(self):
+        """
+        Remind-all doesn't email learners whose assignment was made with ``suppress_email``,
+        and still succeeds for the rest.
+        """
+        self.set_jwt_cookie([
+            {'system_wide_role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': str(TEST_ENTERPRISE_UUID)},
+        ])
+        remindable_assignment = LearnerContentAssignmentFactory(
+            state=LearnerContentAssignmentStateChoices.ALLOCATED,
+            lms_user_id=TEST_OTHER_LMS_USER_ID,
+            transaction_uuid=None,
+            assignment_configuration=self.assignment_configuration,
+        )
+        LearnerContentAssignmentFactory(
+            state=LearnerContentAssignmentStateChoices.ALLOCATED,
+            learner_email=TEST_EMAIL,
+            lms_user_id=TEST_USER_ID,
+            transaction_uuid=None,
+            assignment_configuration=self.assignment_configuration,
+            suppress_email=True,
+        )
+        remind_url = reverse(
+            'api:v1:admin-assignments-remind-all',
+            kwargs={'assignment_configuration_uuid': str(self.assignment_configuration.uuid)},
+        )
+
+        with mock.patch(
+            'enterprise_access.apps.content_assignments.api.send_reminder_email_for_pending_assignment'
+        ) as mock_remind_task:
+            response = self.client.post(remind_url)
+            mock_remind_task.delay.assert_called_once_with(
+                remindable_assignment.uuid,
+                actor_lms_user_id=self.user.lms_user_id,
+                actor_type=AssignmentActorTypes.ADMIN,
+                source=AssignmentSources.API,
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
 
     def test_learner_remind_all_403(self):
         """
