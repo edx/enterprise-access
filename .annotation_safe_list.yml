@@ -79,3 +79,5 @@ customer_billing.HistoricalSspProduct:
   ".. no_pii:": "This model has no PII"
 prompts.HistoricalXpertLearnerPathwaysSystemPrompt:
   ".. no_pii:": "This model has no PII"
+reseller_activations.HistoricalResellerTenantConfig:
+  ".. no_pii:": "This model has no PII"

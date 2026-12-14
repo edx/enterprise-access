@@ -60,6 +60,10 @@ JWT_AUTH.update({
 
 ENABLE_AUTO_AUTH = True
 
+# The LMS service user whose client-credentials JWT may post UHC events locally. See
+# docs/references/reseller_events_webhook.md.
+RESELLER_EVENTS_SERVICE_USERNAMES = {'uhc': ['uhc_events_worker']}
+
 LOGGING = get_logger_config(debug=DEBUG, format_string=LOGGING_FORMAT_STRING)
 LOG_SQL = False
 

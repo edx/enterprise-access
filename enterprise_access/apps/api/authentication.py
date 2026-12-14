@@ -5,7 +5,11 @@ import logging
 
 import stripe
 from django.conf import settings
+from django.utils.encoding import smart_str
+from edx_rest_framework_extensions.auth.jwt.authentication import JwtAuthentication
 from rest_framework import authentication, exceptions
+from rest_framework_jwt.blacklist.exceptions import MissingToken
+from rest_framework_jwt.settings import api_settings as jwt_api_settings
 
 logger = logging.getLogger(__name__)
 
@@ -76,3 +80,27 @@ class StripeWebhookAuthentication(authentication.BaseAuthentication):
 
         # Authentication succeeded - return None since webhooks don't have a user
         # The request is from Stripe's servers, not a logged-in user
+
+
+class ServiceJwtAuthentication(JwtAuthentication):
+    """
+    JWT authentication for a partner's system calling a webhook with an OAuth2 client-credentials token.
+
+    Partners' OAuth2 clients send the token as ``Authorization: Bearer <token>``, and JwtAuthentication only reads
+    ``JWT <token>`` (UHC tech spec, decision D-17). This class accepts either prefix. The token is still verified
+    exactly as JwtAuthentication verifies it, so an opaque (non-JWT) Bearer token is refused: the partner must ask
+    the LMS for a JWT (``token_type=jwt``).
+
+    It never reads the JWT cookie, so a browser session can't call the view.
+    """
+
+    @classmethod
+    def prefixes_match(cls, prefix):
+        return smart_str(prefix).lower() in ('bearer', jwt_api_settings.JWT_AUTH_HEADER_PREFIX.lower())
+
+    @classmethod
+    def get_token_from_cookies(cls, cookies):
+        raise MissingToken()
+
+    def authenticate_header(self, request):
+        return f'Bearer realm="{self.www_authenticate_realm}"'

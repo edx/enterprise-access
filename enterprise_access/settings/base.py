@@ -95,6 +95,7 @@ PROJECT_APPS = (
     'enterprise_access.apps.pathway_eval',
     'enterprise_access.apps.pathways',
     'enterprise_access.apps.personalized_search',
+    'enterprise_access.apps.reseller_activations',
 )
 
 INSTALLED_APPS += THIRD_PARTY_APPS
@@ -801,6 +802,12 @@ STRIPE_WEBHOOK_ENDPOINT_SECRET = None
 
 # Duration of trial period.
 SSP_TRIAL_PERIOD_DAYS = 14
+
+# Usernames of the service users that each reseller's system may authenticate as when it sends events to
+# /api/v1/reseller/<reseller>/events/, keyed by reseller, e.g. {'uhc': ['uhc_events_worker']}. A reseller with
+# no entry gets a 403 for every request. List only LMS service users that already exist, so nobody else can
+# register the username.
+RESELLER_EVENTS_SERVICE_USERNAMES = {}
 
 # Enable the customer billing API endpoints under /api/v1/customer-billing/*
 ENABLE_CUSTOMER_BILLING_API = True

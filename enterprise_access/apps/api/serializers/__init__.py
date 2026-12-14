@@ -58,6 +58,7 @@ from .provisioning import (
     SubscriptionPlanOLIUpdateResponseSerializer,
     SubscriptionPlanOLIUpdateSerializer
 )
+from .reseller_events import UhcInboundEventRequestSerializer, UhcInboundEventResponseSerializer
 from .subsidy_access_policy import (
     GroupMemberWithAggregatesRequestSerializer,
     GroupMemberWithAggregatesResponseSerializer,
