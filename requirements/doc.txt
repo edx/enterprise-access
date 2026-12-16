@@ -24,7 +24,7 @@ annotated-types==0.8.0
     # via
     #   -r requirements/test.txt
     #   pydantic
-anthropic==2.20.0
+anthropic==2.21.0
     # via -r requirements/test.txt
 anyio==4.16.0
     # via
@@ -32,7 +32,7 @@ anyio==4.16.0
     #   anthropic
     #   httpx2
     #   openai
-asgiref==3.13.0
+asgiref==3.14.0
     # via
     #   -r requirements/test.txt
     #   django
@@ -232,7 +232,7 @@ django-simple-history==3.13.0
     # via -r requirements/test.txt
 django-test-migrations==1.7.0
     # via -r requirements/test.txt
-django-waffle==5.0.0
+django-waffle==6.0.0
     # via
     #   -r requirements/test.txt
     #   edx-django-utils
@@ -339,7 +339,7 @@ fastavro==1.14.0
     #   -r requirements/test.txt
     #   confluent-kafka
     #   openedx-events
-filelock==4.5.1
+filelock==4.6.1
     # via
     #   -r requirements/test.txt
     #   python-discovery
@@ -443,11 +443,11 @@ oauthlib==4.0.1
     #   -r requirements/test.txt
     #   requests-oauthlib
     #   social-auth-core
-openai==3.68.0
+openai==3.70.0
     # via -r requirements/test.txt
 openedx-atlas==1.0.0
     # via -r requirements/test.txt
-openedx-events==11.3.0
+openedx-events==11.4.0
     # via
     #   -r requirements/test.txt
     #   edx-event-bus-kafka
@@ -464,7 +464,7 @@ packaging==26.4
     #   sphinx
     #   tox
     #   virtualenv
-platformdirs==4.14.10
+platformdirs==4.15.1
     # via
     #   -r requirements/test.txt
     #   pylint
@@ -554,7 +554,7 @@ pynacl==1.6.2
     # via
     #   -r requirements/test.txt
     #   edx-django-utils
-pyproject-api==1.13.0
+pyproject-api==1.14.1
     # via
     #   -r requirements/test.txt
     #   tox
@@ -575,7 +575,7 @@ python-dateutil==2.9.0.post0
     #   analytics-python
     #   celery
     #   freezegun
-python-discovery==1.9.11
+python-discovery==1.9.14
     # via
     #   -r requirements/test.txt
     #   tox
@@ -593,7 +593,7 @@ pytz==2026.6
     #   -r requirements/test.txt
     #   drf-yasg
     #   snowflake-connector-python
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   -r requirements/test.txt
     #   code-annotations
@@ -604,7 +604,7 @@ pyyaml==6.0.4
     #   swagger-spec-validator
 readme-renderer==46.0
     # via -r requirements/doc.in
-redis==8.2.0
+redis==8.2.1
     # via -r requirements/test.txt
 referencing==0.37.0
     # via
@@ -674,7 +674,7 @@ social-auth-core==4.9.1
     #   -r requirements/test.txt
     #   edx-auth-backends
     #   social-auth-app-django
-soupsieve==4.1.4
+soupsieve==4.1.5
     # via beautifulsoup4
 sphinx==9.1.1
     # via
@@ -729,7 +729,7 @@ tomlkit==0.15.3
     #   edx-lint
     #   pylint
     #   snowflake-connector-python
-tox==4.68.3
+tox==4.69.1
     # via -r requirements/test.txt
 truststore==0.10.5
     # via
@@ -769,7 +769,7 @@ uritemplate==4.2.0
     #   -r requirements/test.txt
     #   drf-spectacular
     #   drf-yasg
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   -r requirements/test.txt
     #   requests
@@ -779,7 +779,7 @@ vine==5.1.0
     #   amqp
     #   celery
     #   kombu
-virtualenv==21.17.4
+virtualenv==21.18.1
     # via
     #   -r requirements/test.txt
     #   tox

@@ -18,7 +18,7 @@ annotated-types==0.8.0
     # via
     #   -r requirements/base.txt
     #   pydantic
-anthropic==2.20.0
+anthropic==2.21.0
     # via -r requirements/base.txt
 anyio==4.16.0
     # via
@@ -26,7 +26,7 @@ anyio==4.16.0
     #   anthropic
     #   httpx2
     #   openai
-asgiref==3.13.0
+asgiref==3.14.0
     # via
     #   -r requirements/base.txt
     #   django
@@ -175,7 +175,7 @@ django-object-actions==5.1.2
     # via -r requirements/base.txt
 django-simple-history==3.13.0
     # via -r requirements/base.txt
-django-waffle==5.0.0
+django-waffle==6.0.0
     # via
     #   -r requirements/base.txt
     #   edx-django-utils
@@ -342,11 +342,11 @@ oauthlib==4.0.1
     #   -r requirements/base.txt
     #   requests-oauthlib
     #   social-auth-core
-openai==3.68.0
+openai==3.70.0
     # via -r requirements/base.txt
 openedx-atlas==1.0.0
     # via -r requirements/base.txt
-openedx-events==11.3.0
+openedx-events==11.4.0
     # via
     #   -r requirements/base.txt
     #   edx-event-bus-kafka
@@ -427,7 +427,7 @@ pytz==2026.6
     #   -r requirements/base.txt
     #   drf-yasg
     #   snowflake-connector-python
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   -r requirements/base.txt
     #   -r requirements/production.in
@@ -436,7 +436,7 @@ pyyaml==6.0.4
     #   drf-yasg
     #   edx-django-release-util
     #   swagger-spec-validator
-redis==8.2.0
+redis==8.2.1
     # via -r requirements/base.txt
 referencing==0.37.0
     # via
@@ -553,7 +553,7 @@ uritemplate==4.2.0
     #   -r requirements/base.txt
     #   drf-spectacular
     #   drf-yasg
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   -r requirements/base.txt
     #   requests
