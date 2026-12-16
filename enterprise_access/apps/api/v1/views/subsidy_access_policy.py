@@ -670,8 +670,37 @@ class SubsidyAccessPolicyRedeemViewset(UserDetailsFromJwtMixin, PermissionRequir
                 - expiration, sooner to expire first
                 - balance, lower balance first
         """
-        redeemable_policies = []
+        redeemable_policies, ordered_non_redeemable_policies = self.evaluate_policies_in_order(
+            enterprise_customer_uuid, lms_user_id, content_key,
+            skip_customer_user_check=skip_customer_user_check,
+            unreachable_subsidy_uuids=unreachable_subsidy_uuids,
+        )
+        # Aggregate the reasons for policies not being redeemable.  This really only works if the reason string
+        # is short and generic because the bucketing logic simply treats entire string as the bucket key.
         non_redeemable_policies = defaultdict(list)
+        for policy, reason in ordered_non_redeemable_policies:
+            non_redeemable_policies[reason].append(policy)
+        return redeemable_policies, non_redeemable_policies
+
+    def evaluate_policies_in_order(
+        self, enterprise_customer_uuid, lms_user_id, content_key,
+        skip_customer_user_check=False, unreachable_subsidy_uuids=None,
+    ) -> tuple[list[SubsidyAccessPolicy], list[tuple[SubsidyAccessPolicy, str]]]:
+        """
+        The evaluation behind ``evaluate_policies()``, with the same arguments, sort and remote calls, for callers that
+        need the order in which the non-redeemable policies were evaluated. Grouping them by reason loses it.
+
+        Nothing else calls this yet: ENT-12430 wires in the multi-plan split planner, which reads each budget's reason
+        from it. The planner sorts its candidates into its own draw order; the evaluation order is for the audit trail,
+        as ``evaluated_budget_uuids`` in the rejected-split event (ENT-12441).
+
+        Returns:
+            tuple of (list of SubsidyAccessPolicy, list of (SubsidyAccessPolicy, str)):
+            The redeemable policies, and each non-redeemable policy with its reason, both in evaluation order.
+            Policies skipped for an unreachable subsidy are in neither.
+        """
+        redeemable_policies = []
+        ordered_non_redeemable_policies = []
         # policy.can_redeem() below would call the unreachable subsidy again and fail the request.
         policies_queryset = self.get_queryset()
         if unreachable_subsidy_uuids:
@@ -700,11 +729,8 @@ class SubsidyAccessPolicyRedeemViewset(UserDetailsFromJwtMixin, PermissionRequir
             if redeemable:
                 redeemable_policies.append(policy)
             else:
-                # Aggregate the reasons for policies not being redeemable.  This really only works if the reason string
-                # is short and generic because the bucketing logic simply treats entire string as the bucket key.
-                non_redeemable_policies[reason].append(policy)
-
-        return redeemable_policies, non_redeemable_policies
+                ordered_non_redeemable_policies.append((policy, reason))
+        return redeemable_policies, ordered_non_redeemable_policies
 
     def policies_with_credit_available(self, enterprise_customer_uuid, lms_user_id):
         """

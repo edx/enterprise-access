@@ -20,7 +20,10 @@ from rest_framework import status
 from rest_framework.reverse import reverse
 
 from enterprise_access.apps.api.serializers import SubsidyAccessPolicyCreditsAvailableResponseSerializer
-from enterprise_access.apps.api.v1.views.subsidy_access_policy import SubsidyAPIUnavailableException
+from enterprise_access.apps.api.v1.views.subsidy_access_policy import (
+    SubsidyAccessPolicyRedeemViewset,
+    SubsidyAPIUnavailableException
+)
 from enterprise_access.apps.api_client.tests.test_utils import MockResponse
 from enterprise_access.apps.content_assignments.constants import (
     AssignmentAutomaticExpiredReason,
@@ -3321,6 +3324,175 @@ class TestSubsidyAccessPolicyCanRedeemView(BaseCanRedeemTestMixin, APITestWithMo
         # Reset current user to be non-staff
         self.user.is_staff = False
         self.user.save()
+
+
+# How a budget's subsidy answers its can_redeem call, which decides that budget's outcome in evaluate_policies().
+REDEEMABLE = 'redeemable'
+NO_BALANCE = 'no_balance'
+SUBSIDY_EXPIRED = 'subsidy_expired'
+SUBSIDY_CAN_REDEEM_PAYLOADS = {
+    REDEEMABLE: {'can_redeem': True, 'active': True},
+    NO_BALANCE: {'can_redeem': False, 'active': True},
+    SUBSIDY_EXPIRED: {'can_redeem': False, 'active': False},
+}
+
+
+@ddt.ddt
+class TestEvaluatePoliciesInOrder(BaseCanRedeemTestMixin, APITestWithMocks):
+    """
+    Tests for ``evaluate_policies_in_order()``, whose ordered ``(policy, reason)`` list of non-redeemable budgets is for
+    the multi-plan split planner, and for ``evaluate_policies()``, which groups that list by reason.
+
+    ``can_redeem()`` runs for real; only the remote calls (the mixin's class-level subsidy client mock, catalog and
+    metadata lookups) are mocked, so the subsidy client's calls are the remote calls the evaluation makes.
+    """
+    lms_user_id = 12345
+    content_key = 'course-v1:edX+Ordered101+3T2026'
+
+    def setUp(self):
+        super().setUp()
+        RequestCache.clear_all_namespaces()
+        self.addCleanup(RequestCache.clear_all_namespaces)
+        # The mixin patches SubsidyAccessPolicy.subsidy_client with one mock shared by every policy.
+        self.subsidy_client = SubsidyAccessPolicy.subsidy_client
+        self.mock_get_content_metadata.return_value = {
+            'content_uuid': str(uuid4()),
+            'content_key': self.content_key,
+            'source': 'edX',
+            'content_price': 5000,
+        }
+
+        # Four budgets, each on its own subsidy. Their subsidy expirations make the sort's order differ from the
+        # creation order and from the queryset's ``-created`` order, so the expected order below can only come
+        # from the order in which they were evaluated.
+        expiration_by_creation_index = [
+            '2031-01-01T00:00:00Z',
+            '2029-01-01T00:00:00Z',
+            '2032-01-01T00:00:00Z',
+            '2030-01-01T00:00:00Z',
+        ]
+        policies = [
+            PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+                enterprise_customer_uuid=self.enterprise_uuid,
+                spend_limit=500000,
+                per_learner_spend_limit=None,
+            )
+            for _ in expiration_by_creation_index
+        ]
+        self.subsidy_records = {
+            policy.subsidy_uuid: {'expiration_datetime': expiration, 'current_balance': 100000}
+            for policy, expiration in zip(policies, expiration_by_creation_index)
+        }
+        self.policies_in_evaluation_order = [policies[1], policies[3], policies[0], policies[2]]
+        self.subsidy_client.retrieve_subsidy.side_effect = (
+            lambda subsidy_uuid: self.subsidy_records[subsidy_uuid]
+        )
+
+        self.viewset = SubsidyAccessPolicyRedeemViewset(
+            action='can_redeem', kwargs={'enterprise_customer_uuid': self.enterprise_uuid},
+        )
+
+    def _set_outcomes(self, outcomes_in_evaluation_order):
+        """
+        Make each budget's subsidy answer can_redeem with the given outcome, by position in evaluation order.
+        """
+        payload_by_subsidy_uuid = {
+            str(policy.subsidy_uuid): {
+                **SUBSIDY_CAN_REDEEM_PAYLOADS[outcome],
+                'content_price': 5000,
+                'unit': 'usd_cents',
+                'all_transactions': [],
+            }
+            for policy, outcome in zip(self.policies_in_evaluation_order, outcomes_in_evaluation_order)
+        }
+        self.subsidy_client.can_redeem.side_effect = (
+            lambda subsidy_uuid, *args: payload_by_subsidy_uuid[str(subsidy_uuid)]
+        )
+
+    def _evaluate(self, evaluate):
+        """
+        Run ``evaluate``, a method of the viewset, as if in a fresh request, spying on each policy's can_redeem().
+
+        Returns the result, the subsidy client's calls (the remote calls made), and the policies can_redeem() ran on.
+        """
+        RequestCache.clear_all_namespaces()
+        self.subsidy_client.reset_mock()
+        with mock.patch.object(
+            PerLearnerSpendCreditAccessPolicy, 'can_redeem',
+            autospec=True, side_effect=PerLearnerSpendCreditAccessPolicy.can_redeem,
+        ) as spy_can_redeem:
+            result = evaluate(
+                self.enterprise_uuid, self.lms_user_id, self.content_key,
+                # Not under test here: skip the LMS lookup of the learner's link to the customer.
+                skip_customer_user_check=True,
+            )
+        evaluated_policies = [call_args.args[0] for call_args in spy_can_redeem.call_args_list]
+        return result, list(self.subsidy_client.mock_calls), evaluated_policies
+
+    def _by_index(self, indexes):
+        return [self.policies_in_evaluation_order[i] for i in indexes]
+
+    @ddt.data(
+        {
+            # One redeemable budget and three that are not, with two different reasons interleaved, so the
+            # grouped mapping alone can't tell that the expired budget was evaluated between the other two.
+            'outcomes': [NO_BALANCE, SUBSIDY_EXPIRED, REDEEMABLE, NO_BALANCE],
+            'expected_redeemable': [2],
+            'expected_grouped': [(REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY, [0, 3]), (REASON_SUBSIDY_EXPIRED, [1])],
+            'expected_ordered': [
+                (0, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+                (1, REASON_SUBSIDY_EXPIRED),
+                (3, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+            ],
+        },
+        {
+            # Every budget can redeem: nothing is listed.
+            'outcomes': [REDEEMABLE, REDEEMABLE, REDEEMABLE, REDEEMABLE],
+            'expected_redeemable': [0, 1, 2, 3],
+            'expected_grouped': [],
+            'expected_ordered': [],
+        },
+        {
+            # No budget can redeem: every budget is listed, in evaluation order.
+            'outcomes': [SUBSIDY_EXPIRED, NO_BALANCE, NO_BALANCE, SUBSIDY_EXPIRED],
+            'expected_redeemable': [],
+            'expected_grouped': [(REASON_SUBSIDY_EXPIRED, [0, 3]), (REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY, [1, 2])],
+            'expected_ordered': [
+                (0, REASON_SUBSIDY_EXPIRED),
+                (1, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+                (2, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+                (3, REASON_SUBSIDY_EXPIRED),
+            ],
+        },
+    )
+    @ddt.unpack
+    def test_ordered_reasons(self, outcomes, expected_redeemable, expected_grouped, expected_ordered):
+        """
+        The ordered list holds the non-redeemable budgets in evaluation order with their reasons.
+        evaluate_policies() groups them by reason, with the same redeemable budgets and remote calls.
+        """
+        self._set_outcomes(outcomes)
+
+        (redeemable, ordered), remote_calls, evaluated_policies = self._evaluate(
+            self.viewset.evaluate_policies_in_order,
+        )
+        (grouped_redeemable, grouped), grouped_remote_calls, _ = self._evaluate(self.viewset.evaluate_policies)
+
+        assert redeemable == grouped_redeemable == self._by_index(expected_redeemable)
+        assert ordered == [
+            (self.policies_in_evaluation_order[index], reason) for index, reason in expected_ordered
+        ]
+        # Including the order of the reason buckets, which decides the order of the response's reasons.
+        assert list(grouped.items()) == [
+            (reason, self._by_index(indexes)) for reason, indexes in expected_grouped
+        ]
+
+        # can_redeem() ran exactly once per budget.
+        assert evaluated_policies == self.policies_in_evaluation_order
+        assert [call_args.args[0] for call_args in self.subsidy_client.can_redeem.call_args_list] == [
+            policy.subsidy_uuid for policy in self.policies_in_evaluation_order
+        ]
+        assert remote_calls == grouped_remote_calls
 
 
 @ddt.ddt
