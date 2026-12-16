@@ -356,6 +356,15 @@ what is true without that state (see `send_renewal_failed_payment_email_task`).
   drives the whole wait and fallback; wrap `retry` with `mock.patch.object(task, 'retry', wraps=task.retry)` to
   assert the countdown.
 
+### 35. New non-null columns keep a database default (`db_default`)
+
+Migrations run before every pod is on the new code. On MySQL, Django's `AddField` adds a `NOT NULL` column with a
+temporary default and then drops it, so a pod still on the old release fails to insert rows into that table (and
+into its simple-history table, so any save of an existing row fails too). Give new non-null fields
+`db_default=<value>` beside `default=<value>`; `sqlmigrate` should show `DEFAULT ...` and no `DROP DEFAULT`. To test
+it, insert with the pre-migration model state after applying the migration (django-test-migrations `Migrator`).
+Example: `CheckoutIntent.in_renewal_grace_period` (customer_billing migration 0045).
+
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator
 - Use separate serializers for request/response
