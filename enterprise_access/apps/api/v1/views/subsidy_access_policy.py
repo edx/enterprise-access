@@ -39,6 +39,7 @@ from enterprise_access.apps.content_assignments.constants import AssignmentSourc
 from enterprise_access.apps.content_metadata.api import get_and_cache_content_metadata
 from enterprise_access.apps.core.constants import (
     SUBSIDY_ACCESS_POLICY_ALLOCATION_PERMISSION,
+    SUBSIDY_ACCESS_POLICY_MULTI_PLAN_WRITE_PERMISSION,
     SUBSIDY_ACCESS_POLICY_READ_PERMISSION,
     SUBSIDY_ACCESS_POLICY_REDEMPTION_PERMISSION,
     SUBSIDY_ACCESS_POLICY_TRANSACTIONS_EXPORT_PERMISSION,
@@ -62,6 +63,7 @@ from enterprise_access.apps.subsidy_access_policy.constants import (
     REASON_SUBSIDY_EXPIRED,
     SORT_BY_ENROLLMENT_COUNT,
     MissingSubsidyAccessReasonUserMessages,
+    PolicyTypes,
     TransactionStateChoices
 )
 from enterprise_access.apps.subsidy_access_policy.content_metadata_api import make_list_price_dict
@@ -82,6 +84,7 @@ from enterprise_access.apps.subsidy_access_policy.subsidy_api import (
     get_subsidy_transactions_export
 )
 from enterprise_access.apps.subsidy_access_policy.utils import sort_subsidy_access_policies_for_redemption
+from enterprise_access.apps.subsidy_request.api import is_multi_plan_enabled
 from enterprise_access.apps.subsidy_request.constants import LC_NON_RE_REQUESTABLE_STATES
 from enterprise_access.apps.subsidy_request.models import LearnerCreditRequest
 
@@ -161,12 +164,42 @@ def zip_group_members_data_with_enrollment_count(member_results, subsidy_learner
 
 def policy_permission_detail_fn(request, *args, uuid=None, **kwargs):
     """
-    Helper to use with @permission_required on detail-type endpoints (retrieve, update, partial_update, destroy).
+    Helper to use with @permission_required on detail-type endpoints (retrieve, update, partial_update, destroy,
+    multi_plan_funding). Returns None for an unknown or malformed uuid, so the requester gets the same 403 as for
+    another customer's policy and the response doesn't reveal whether a policy exists.
 
     Args:
         uuid (str): UUID representing a SubsidyAccessPolicy object.
     """
-    return utils.get_policy_customer_uuid(uuid)
+    with suppress(ValidationError):  # Ignore if `uuid` is not a valid uuid
+        return utils.get_policy_customer_uuid(uuid)
+    return None
+
+
+MULTI_PLAN_FUNDING_DISABLED = 'multi_plan_funding_disabled'
+BUDGET_NOT_MULTI_PLAN_ELIGIBLE = 'budget_not_multi_plan_eligible'
+
+
+def _multi_plan_funding_error(error_code, detail):
+    """
+    Build a 422 response for the multi-plan-funding action: ``{"error_code": ..., "detail": ...}``.
+    """
+    return Response({'error_code': error_code, 'detail': detail}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+
+
+def _multi_plan_ineligibility_reason(policy):
+    """
+    Return why a budget can't be opted in to multi-plan funding, or None if it can.
+
+    Only an active, non-retired per-learner spend budget with B&R off can fund part of a split (tech spec KD-10).
+    """
+    if policy.policy_type != PolicyTypes.PER_LEARNER_SPEND_CREDIT:
+        return 'Only per-learner spend budgets can be added to multi-plan funding.'
+    if policy.bnr_enabled:
+        return 'Budgets with Browse & Request turned on cannot be added to multi-plan funding.'
+    if not policy.is_redemption_enabled:
+        return 'Inactive or retired budgets cannot be added to multi-plan funding.'
+    return None
 
 
 def _get_reasons_for_no_redeemable_policies(enterprise_customer_uuid, non_redeemable_policies_by_reason):
@@ -431,6 +464,65 @@ class SubsidyAccessPolicyViewSet(
         policy_to_soft_delete.delete(reason=delete_reason)
 
         response_serializer = serializers.SubsidyAccessPolicyResponseSerializer(policy_to_soft_delete)
+        return Response(response_serializer.data, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=[SUBSIDY_ACCESS_POLICY_CRUD_API_TAG],
+        summary='Opt a budget in to or out of multi-plan funding.',
+        description=(
+            '``is_multi_plan_eligible`` is required, although PATCH schemas show it as optional. For enterprise '
+            'admins and operators of the budget\'s customer, while multi-plan funding is on for it. Opting out is '
+            'always allowed then; opting in needs an active, non-retired per-learner spend budget without B&R.'
+        ),
+        request=serializers.SubsidyAccessPolicyMultiPlanFundingRequestSerializer,
+        responses={
+            status.HTTP_200_OK: serializers.SubsidyAccessPolicyResponseSerializer,
+            status.HTTP_400_BAD_REQUEST: OpenApiResponse(
+                description='``is_multi_plan_eligible`` is missing or not a JSON boolean.',
+            ),
+            status.HTTP_403_FORBIDDEN: OpenApiResponse(
+                description=(
+                    'The requester is not an admin or operator of the budget\'s enterprise customer, or no budget '
+                    'has this uuid.'
+                ),
+            ),
+            status.HTTP_422_UNPROCESSABLE_ENTITY: OpenApiResponse(
+                response=serializers.SubsidyAccessPolicyMultiPlanFundingErrorResponseSerializer,
+                description=(
+                    f'``{MULTI_PLAN_FUNDING_DISABLED}``: multi-plan funding is off for the customer (global switch '
+                    f'or customer setting). ``{BUDGET_NOT_MULTI_PLAN_ELIGIBLE}``: the budget cannot be opted in.'
+                ),
+            ),
+        },
+    )
+    @action(detail=True, methods=['patch'], url_path='multi-plan-funding', url_name='multi-plan-funding')
+    @permission_required(SUBSIDY_ACCESS_POLICY_MULTI_PLAN_WRITE_PERMISSION, fn=policy_permission_detail_fn)
+    def multi_plan_funding(self, request, *args, uuid=None, **kwargs):
+        """
+        Opts a single `SubsidyAccessPolicy` in to or out of multi-plan funding, and returns the policy.
+        """
+        request_serializer = serializers.SubsidyAccessPolicyMultiPlanFundingRequestSerializer(data=request.data)
+        request_serializer.is_valid(raise_exception=True)
+        is_multi_plan_eligible = request_serializer.validated_data['is_multi_plan_eligible']
+        policy = get_object_or_404(self.get_queryset(), uuid=uuid)
+
+        if not is_multi_plan_enabled(policy.enterprise_customer_uuid):
+            return _multi_plan_funding_error(
+                MULTI_PLAN_FUNDING_DISABLED, 'Multi-plan funding is turned off for this enterprise customer.',
+            )
+        if is_multi_plan_eligible and (reason := _multi_plan_ineligibility_reason(policy)):
+            return _multi_plan_funding_error(BUDGET_NOT_MULTI_PLAN_ELIGIBLE, reason)
+
+        if policy.is_multi_plan_eligible != is_multi_plan_eligible:
+            policy.is_multi_plan_eligible = is_multi_plan_eligible
+            # HistoryRequestMiddleware records the requesting user on the history row.
+            policy.save(update_fields=['is_multi_plan_eligible', 'modified'])
+            logger.info(
+                'Set is_multi_plan_eligible=%s on policy %s for enterprise customer %s (user_id=%s)',
+                is_multi_plan_eligible, policy.uuid, policy.enterprise_customer_uuid, request.user.id,
+            )
+
+        response_serializer = serializers.SubsidyAccessPolicyResponseSerializer(policy)
         return Response(response_serializer.data, status=status.HTTP_200_OK)
 
 

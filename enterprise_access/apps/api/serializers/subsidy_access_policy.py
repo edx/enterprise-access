@@ -431,6 +431,44 @@ class SubsidyAccessPolicyCanRequestRequestSerializer(serializers.Serializer):
     )
 
 
+class StrictBooleanField(serializers.BooleanField):
+    """
+    A BooleanField that accepts only JSON ``true`` or ``false``, not the strings and numbers DRF's field coerces.
+    """
+
+    def to_internal_value(self, data):
+        """Refuse anything but a bool."""
+        if not isinstance(data, bool):
+            self.fail('invalid', input=data)
+        return data
+
+
+# pylint: disable=abstract-method
+class SubsidyAccessPolicyMultiPlanFundingRequestSerializer(serializers.Serializer):
+    """
+    Request serializer to opt a budget in to or out of multi-plan funding.
+
+    For view: SubsidyAccessPolicyViewSet.multi_plan_funding
+    """
+
+    is_multi_plan_eligible = StrictBooleanField(
+        required=True,
+        help_text='True to let this budget fund part of an enrollment that one budget cannot pay alone.',
+    )
+
+
+# pylint: disable=abstract-method
+class SubsidyAccessPolicyMultiPlanFundingErrorResponseSerializer(serializers.Serializer):
+    """
+    Response serializer for a refused multi-plan funding change (422).
+
+    For view: SubsidyAccessPolicyViewSet.multi_plan_funding
+    """
+
+    error_code = serializers.CharField(help_text='multi_plan_funding_disabled or budget_not_multi_plan_eligible.')
+    detail = serializers.CharField(help_text='Why the change was refused.')
+
+
 # pylint: disable=abstract-method
 class SubsidyAccessPolicyDeleteRequestSerializer(serializers.Serializer):
     """

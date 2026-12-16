@@ -9,9 +9,11 @@ from unittest.mock import call, patch
 from uuid import UUID, uuid4
 
 import ddt
+import factory
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from edx_django_utils.cache import RequestCache
+from edx_toggles.toggles.testutils import override_waffle_switch
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ConnectTimeout, HTTPError, ReadTimeout, SSLError
 from rest_framework import status
@@ -32,6 +34,7 @@ from enterprise_access.apps.content_assignments.tests.factories import (
     LearnerContentAssignmentFactory
 )
 from enterprise_access.apps.core.constants import (
+    ALL_ACCESS_CONTEXT,
     SYSTEM_ENTERPRISE_ADMIN_ROLE,
     SYSTEM_ENTERPRISE_LEARNER_ROLE,
     SYSTEM_ENTERPRISE_OPERATOR_ROLE
@@ -65,6 +68,11 @@ from enterprise_access.apps.subsidy_access_policy.tests.factories import (
 from enterprise_access.apps.subsidy_access_policy.utils import create_idempotency_key_for_transaction
 from enterprise_access.apps.subsidy_request.constants import SubsidyRequestStates
 from enterprise_access.apps.subsidy_request.models import LearnerCreditRequest, LearnerCreditRequestConfiguration
+from enterprise_access.apps.subsidy_request.tests.factories import (
+    LearnerCreditRequestConfigurationFactory,
+    SubsidyRequestCustomerConfigurationFactory
+)
+from enterprise_access.toggles import MULTI_PLAN_FUNDING
 from test_utils import TEST_ENTERPRISE_GROUP_UUID, TEST_USER_RECORD, APITestWithMocks
 
 SUBSIDY_ACCESS_POLICY_LIST_ENDPOINT = reverse('api:v1:subsidy-access-policies-list')
@@ -1166,6 +1174,229 @@ class TestAdminPolicyCreateView(CRUDViewTestMixin, APITestWithMocks):
         assert response.status_code == status.HTTP_201_CREATED
         created_policy = SubsidyAccessPolicy.objects.get(uuid=response.json()['uuid'])
         assert created_policy.is_multi_plan_eligible is False
+
+
+@ddt.ddt
+class TestPolicyMultiPlanFundingView(CRUDViewTestMixin, APITestWithMocks):
+    """
+    Tests for ``PATCH /api/v1/subsidy-access-policies/{uuid}/multi-plan-funding/`` (ENT-12444).
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.setup_subsidy_mocks()
+        self.mock_subsidy_client.list_subsidy_transactions.return_value = {
+            'results': [], 'aggregates': {'total_quantity': 0},
+        }
+        # The switch's value is request-cached; see docs/architecture-patterns.md #33.
+        RequestCache.clear_all_namespaces()
+        self.addCleanup(RequestCache.clear_all_namespaces)
+        self.customer_config = SubsidyRequestCustomerConfigurationFactory(
+            enterprise_customer_uuid=TEST_ENTERPRISE_UUID,
+            subsidy_requests_enabled=False,
+            enable_multi_plan_funding=True,
+        )
+        self.policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+            enterprise_customer_uuid=TEST_ENTERPRISE_UUID,
+            spend_limit=3,
+            active=True,
+        )
+
+    def _url(self, policy_uuid):
+        return f'/api/v1/subsidy-access-policies/{policy_uuid}/multi-plan-funding/'  # As the admin portal calls it.
+
+    def _patch(
+        self, policy_uuid, body, role=SYSTEM_ENTERPRISE_ADMIN_ROLE, context=TEST_ENTERPRISE_UUID, switch_on=True,
+    ):
+        """Send the PATCH as ``role`` of the customer ``context``, with the global switch on or off."""
+        self.set_jwt_cookie([{'system_wide_role': role, 'context': str(context)}])
+        with override_waffle_switch(MULTI_PLAN_FUNDING, switch_on):
+            return self.client.patch(self._url(policy_uuid), body, format='json')
+
+    def _assert_unchanged(self, policy, expected_value, history_count=1):
+        policy.refresh_from_db()
+        assert policy.is_multi_plan_eligible is expected_value
+        assert policy.history.count() == history_count
+
+    @ddt.data(
+        # Admins and operators of the budget's customer may change it.
+        {'role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': TEST_ENTERPRISE_UUID, 'expected_status': 200},
+        {'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': TEST_ENTERPRISE_UUID, 'expected_status': 200},
+        # Learners, and admins or operators of another customer, may not.
+        {'role': SYSTEM_ENTERPRISE_LEARNER_ROLE, 'context': TEST_ENTERPRISE_UUID, 'expected_status': 403},
+        {'role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': uuid4(), 'expected_status': 403},
+        {'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': uuid4(), 'expected_status': 403},
+        # Nor may a role this service doesn't know.
+        {'role': 'some-other-role', 'context': TEST_ENTERPRISE_UUID, 'expected_status': 403},
+    )
+    @ddt.unpack
+    def test_permissions(self, role, context, expected_status):
+        """Only an enterprise admin or operator of the budget's customer can opt it in."""
+        response = self._patch(self.policy.uuid, {'is_multi_plan_eligible': True}, role=role, context=context)
+
+        assert response.status_code == expected_status
+        self.policy.refresh_from_db()
+        assert self.policy.is_multi_plan_eligible is (expected_status == status.HTTP_200_OK)
+
+    @ddt.data(
+        # This action.
+        {'method': 'patch', 'url_name': 'multi-plan-funding'},
+        # The policy's other detail endpoints, which share its permission check.
+        {'method': 'get', 'url_name': 'detail'},
+        {'method': 'put', 'url_name': 'detail'},
+        {'method': 'patch', 'url_name': 'detail'},
+        {'method': 'delete', 'url_name': 'detail'},
+    )
+    @ddt.unpack
+    def test_unknown_or_malformed_policy_uuid_is_403(self, method, url_name):
+        """
+        Even for an operator of every customer, it is the same answer as another customer's budget, so the response
+        doesn't reveal whether a budget exists.
+        """
+        self.set_jwt_cookie([{'system_wide_role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': ALL_ACCESS_CONTEXT}])
+
+        for policy_uuid in (str(uuid4()), 'not-a-uuid'):
+            url = reverse(f'api:v1:subsidy-access-policies-{url_name}', kwargs={'uuid': policy_uuid})
+            assert getattr(self.client, method)(url).status_code == status.HTTP_403_FORBIDDEN
+
+    @ddt.data(
+        # The field is missing.
+        {'body': {}},
+        # Only another field is sent.
+        {'body': {'other_field': True}},
+        # Null.
+        {'body': {'is_multi_plan_eligible': None}},
+        # A string and a number, which DRF's own BooleanField accepts.
+        {'body': {'is_multi_plan_eligible': 'true'}},
+        {'body': {'is_multi_plan_eligible': 1}},
+        # Not a scalar.
+        {'body': {'is_multi_plan_eligible': []}},
+    )
+    @ddt.unpack
+    def test_invalid_body(self, body):
+        """The body must hold ``is_multi_plan_eligible`` as a JSON boolean."""
+        response = self._patch(self.policy.uuid, body)
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert 'is_multi_plan_eligible' in response.json()
+        self._assert_unchanged(self.policy, False)
+
+    @ddt.data(
+        # Global switch off, customer on.
+        {'switch_on': False, 'customer_on': True, 'has_config': True, 'requested_value': True},
+        {'switch_on': False, 'customer_on': True, 'has_config': True, 'requested_value': False},
+        # Switch on, customer off or without a configuration.
+        {'switch_on': True, 'customer_on': False, 'has_config': True, 'requested_value': True},
+        {'switch_on': True, 'customer_on': False, 'has_config': True, 'requested_value': False},
+        {'switch_on': True, 'customer_on': False, 'has_config': False, 'requested_value': True},
+    )
+    @ddt.unpack
+    def test_multi_plan_funding_off(self, switch_on, customer_on, has_config, requested_value):
+        """While multi-plan funding is off for the customer, neither opting in nor out is allowed (422)."""
+        stored_value = not requested_value
+        self.policy.is_multi_plan_eligible = stored_value
+        self.policy.save()
+        self.customer_config.enable_multi_plan_funding = customer_on
+        self.customer_config.save()
+        if not has_config:
+            self.customer_config.delete()
+
+        response = self._patch(self.policy.uuid, {'is_multi_plan_eligible': requested_value}, switch_on=switch_on)
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.json() == {
+            'error_code': 'multi_plan_funding_disabled',
+            'detail': 'Multi-plan funding is turned off for this enterprise customer.',
+        }
+        self._assert_unchanged(self.policy, stored_value, history_count=2)
+
+    @ddt.data(
+        # An enrollment-cap budget: only a per-learner spend budget can be a leg of a split.
+        {'policy_factory': PerLearnerEnrollmentCapLearnerCreditAccessPolicyFactory, 'overrides': {},
+         'expected_detail': 'Only per-learner spend budgets can be added to multi-plan funding.'},
+        # An assignment budget: likewise.
+        {'policy_factory': AssignedLearnerCreditAccessPolicyFactory,
+         'overrides': {'assignment_configuration': factory.SubFactory(
+             AssignmentConfigurationFactory, enterprise_customer_uuid=TEST_ENTERPRISE_UUID,
+         )},
+         'expected_detail': 'Only per-learner spend budgets can be added to multi-plan funding.'},
+        # A per-learner spend budget with Browse & Request on.
+        {'policy_factory': PerLearnerSpendCapLearnerCreditAccessPolicyFactory,
+         'overrides': {'learner_credit_request_config': factory.SubFactory(LearnerCreditRequestConfigurationFactory)},
+         'expected_detail': 'Budgets with Browse & Request turned on cannot be added to multi-plan funding.'},
+        # An inactive per-learner spend budget.
+        {'policy_factory': PerLearnerSpendCapLearnerCreditAccessPolicyFactory, 'overrides': {'active': False},
+         'expected_detail': 'Inactive or retired budgets cannot be added to multi-plan funding.'},
+        # A retired per-learner spend budget.
+        {'policy_factory': PerLearnerSpendCapLearnerCreditAccessPolicyFactory, 'overrides': {'retired': True},
+         'expected_detail': 'Inactive or retired budgets cannot be added to multi-plan funding.'},
+    )
+    @ddt.unpack
+    def test_ineligible_budget_can_only_opt_out(self, policy_factory, overrides, expected_detail):
+        """A budget that can't be a leg of a split can't be opted in (422), but one opted in earlier can opt out."""
+        policy = policy_factory(enterprise_customer_uuid=TEST_ENTERPRISE_UUID, **overrides)
+
+        opt_in_response = self._patch(policy.uuid, {'is_multi_plan_eligible': True})
+
+        assert opt_in_response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert opt_in_response.json() == {'error_code': 'budget_not_multi_plan_eligible', 'detail': expected_detail}
+        self._assert_unchanged(policy, False)
+        self._assert_can_opt_out(policy)
+
+    def test_eligible_budget_can_opt_out(self):
+        self._assert_can_opt_out(self.policy)
+
+    def _assert_can_opt_out(self, policy):
+        """Store the budget as opted in, then assert that the endpoint opts it out."""
+        policy.is_multi_plan_eligible = True
+        policy.save()
+
+        response = self._patch(policy.uuid, {'is_multi_plan_eligible': False})
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()['is_multi_plan_eligible'] is False
+        policy.refresh_from_db()
+        assert policy.is_multi_plan_eligible is False
+
+    @ddt.data(
+        # An admin of the budget's customer, in the admin portal.
+        {'role': SYSTEM_ENTERPRISE_ADMIN_ROLE},
+        # An operator.
+        {'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE},
+    )
+    @ddt.unpack
+    def test_opt_in_returns_policy_and_records_history(self, role):
+        """Opting in returns the policy as the detail endpoint does, and the history row names the requesting user."""
+        response = self._patch(self.policy.uuid, {'is_multi_plan_eligible': True}, role=role)
+
+        assert response.status_code == status.HTTP_200_OK
+        detail_response = self.client.get(
+            reverse('api:v1:subsidy-access-policies-detail', kwargs={'uuid': str(self.policy.uuid)}),
+        )
+        assert response.json() == detail_response.json()
+        assert response.json()['is_multi_plan_eligible'] is True
+
+        self.policy.refresh_from_db()
+        assert self.policy.is_multi_plan_eligible is True
+        latest_record = self.policy.history.order_by('-history_id').first()
+        assert latest_record.is_multi_plan_eligible is True
+        assert latest_record.history_user == self.user
+        assert self.policy.history.count() == 2
+
+    def test_unauthenticated_is_401(self):
+        self.client.cookies.clear()
+        response = self.client.patch(self._url(self.policy.uuid), {'is_multi_plan_eligible': True}, format='json')
+
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
+        self._assert_unchanged(self.policy, False)
+
+    def test_unchanged_value_writes_no_history(self):
+        """Sending the value the budget already has succeeds without writing a history row."""
+        response = self._patch(self.policy.uuid, {'is_multi_plan_eligible': False})
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()['is_multi_plan_eligible'] is False
+        self._assert_unchanged(self.policy, False)
 
 
 @ddt.ddt
