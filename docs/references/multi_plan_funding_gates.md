@@ -1,21 +1,26 @@
 # Multi-plan learner credit funding: on/off controls
 
-Introduced for **ENT-12428** (epic ENT-12102). Multi-plan funding lets one enrollment be paid from more than one
-learner credit budget. This note covers only the controls that turn it on; the funding logic itself ships separately.
+Introduced for **ENT-12428** (epic ENT-12102); the budget opt-in was added by **ENT-12435**. Multi-plan funding lets
+one enrollment be paid from more than one learner credit budget. This note covers only the controls that turn it on;
+the funding logic itself ships separately.
 
-## The three controls
+## The controls
 
 | Control | Where | Scope | Who sets it |
 |---|---|---|---|
 | `enterprise_access.multi_plan_funding` | enterprise-access Django admin → Waffle → **Switches** | Global kill switch | Engineering / release |
 | `SubsidyRequestCustomerConfiguration.enable_multi_plan_funding` | enterprise-access Django admin → Subsidy request customer configurations | One customer | Enterprise Customer Success |
+| `SubsidyAccessPolicy.is_multi_plan_eligible` | enterprise-access Django admin → Per learner spend credit access policies | One budget | Operators |
 | `enterprise.multi_plan_funding_enabled` | LMS Django admin → Waffle → **Flags** (edx-enterprise) | Admin portal UI, per user | Engineering / release |
 
-The first two are backend gates. Check both with `subsidy_request.api.is_multi_plan_enabled(enterprise_customer_uuid)`,
-which is `True` only when the switch is on **and** the customer's configuration exists with the field on. A customer
-with no configuration row is off. The switch is read first, so nothing is queried while it's off.
+The first two are backend gates for the whole customer. Check both with
+`subsidy_request.api.is_multi_plan_enabled(enterprise_customer_uuid)`, which is `True` only when the switch is on
+**and** the customer's configuration exists with the field on. A customer with no configuration row is off. The
+switch is read first, so nothing is queried while it's off.
 
-The third is not read by enterprise-access. The LMS returns it to the admin portal as
+The third picks which of the customer's budgets may fund part of an enrollment (see *The budget opt-in* below).
+
+The fourth is not read by enterprise-access. The LMS returns it to the admin portal as
 `enterprise_features.enterprise_multi_plan_funding_enabled`, and it only shows or hides the multi-plan UI.
 
 ## The customer setting in the API
@@ -28,11 +33,34 @@ every change is kept in the model's history with the user who made it.
 The API returns the computed value: `True` only when both the global switch and the customer's field are on. Turning
 the switch off makes the API return `False` for every customer, which hides the multi-plan UI in the admin portal.
 
+## The budget opt-in
+
+`SubsidyAccessPolicy.is_multi_plan_eligible` (default `False`, kept in the policy's history) says whether a budget may
+pay part of an enrollment that no single budget can pay alone. Every budget starts out of the multi-plan pool
+(`False`); migration 0033 left every existing budget out too. It only matters while `is_multi_plan_enabled()` is
+`True` for the budget's customer: turning the customer or the switch off doesn't clear it, so the budgets come back in
+as they were when it's turned on again. Only per-learner spend budgets with Browse & Request off can be a leg of a
+split, so Django admin shows the field only on per-learner spend budgets.
+
+**The flag is an opt-in, not an eligibility check.** Nothing clears it when a budget later stops being able to fund a
+split (it is deactivated or retired, Browse & Request is turned on, or its subsidy expires), and Django admin doesn't
+check those rules when an operator ticks it. The split planner must check every opted-in budget's eligibility again
+when it plans, not trust the flag alone.
+
+The policy list and detail endpoints (`GET /api/v1/subsidy-access-policies/`) return it **read-only**. The policy
+`PUT`/`PATCH` rejects it with 400 (`Field(s) are not updatable`), like any other field it can't change, and the create
+endpoint ignores it, so a new budget always starts out of the pool. Learner-facing responses (can-redeem,
+credits-available) don't include it.
+
+The column keeps its database default (`db_default=False`), so pods still on the previous release can insert policies
+and their history rows while the migration is deployed.
+
 ## Turning it on for a customer
 
 1. Turn on `enterprise_access.multi_plan_funding` (once per environment).
 2. Tick **Enable multi plan funding** on the customer's subsidy request customer configuration.
 3. For the admin portal UI, also turn on the LMS flag `enterprise.multi_plan_funding_enabled` for the admins who
    should see it.
+4. Opt in the budgets that may fund part of an enrollment (`is_multi_plan_eligible`, in Django admin).
 
 Turning the switch off stops multi-plan funding for every customer without touching their settings.

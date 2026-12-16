@@ -285,6 +285,18 @@ class TestSubsidyAccessPolicyRedeemableResponseSerializer(TestCase):
         )
         self.assertEqual(data["policy_redemption_url"], expected_url)
 
+    def test_omits_is_multi_plan_eligible(self):
+        """
+        The multi-plan opt-in is admin configuration, so learner-facing responses (can-redeem, credits-available)
+        keep their shape and don't include it.
+        """
+        self.redeemable_policy.is_multi_plan_eligible = True
+        self.redeemable_policy.save()
+
+        data = SubsidyAccessPolicyRedeemableResponseSerializer(self.redeemable_policy).data
+
+        self.assertNotIn("is_multi_plan_eligible", data)
+
     @ddt.data(
         {
             "late_redemption_allowed_until": None,

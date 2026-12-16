@@ -179,6 +179,7 @@ class SubsidyAccessPolicyResponseSerializer(serializers.ModelSerializer):
             'active',
             'retired',
             'retired_at',
+            'is_multi_plan_eligible',
             'enterprise_customer_uuid',
             'catalog_uuid',
             'subsidy_uuid',
@@ -586,7 +587,8 @@ class SubsidyAccessPolicyRedeemableResponseSerializer(serializers.ModelSerialize
 
     class Meta:
         model = SubsidyAccessPolicy
-        exclude = ('created', 'modified')
+        # is_multi_plan_eligible is admin configuration; learner responses keep their shape.
+        exclude = ('created', 'modified', 'is_multi_plan_eligible')
 
     def get_policy_redemption_url(self, obj):
         """
