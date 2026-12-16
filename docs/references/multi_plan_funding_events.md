@@ -4,7 +4,7 @@ Introduced for **ENT-12441** (epic ENT-12102, tech spec KD-8). Two Segment event
 enrollment paid from two learner credit budgets (a *split*). The property list is in `docs/segment_events.rst`.
 
 **Provisional.** The names (`edx.server.enterprise-access.multi-plan-funding.funded` / `.rejected`, in
-`SegmentEvents`) and properties are assumed until OQ-22 (Data) confirms them. `funded`'s payload is not defined yet.
+`SegmentEvents`) and properties are assumed until OQ-22 (Data) confirms them.
 
 **Nothing sends them yet.** [ENT-12440](https://2u-internal.atlassian.net/browse/ENT-12440), the redeem flow, owns
 what is left of ENT-12441: sending both events, and reading `funded`'s `primary_spend_available_after_cents` fresh
@@ -42,10 +42,23 @@ send_multi_plan_funding_event(MultiPlanRejectedEvent(
   dropped.
 * Reason codes (`MultiPlanFundingRejectReasons`) and skip reasons (`MultiPlanFundingSkipReasons`) are constants in
   `subsidy_access_policy/constants.py`, for the planner to reuse.
+* `funded` is a `MultiPlanFundedEvent` with `legs` (`FundingLeg`, in draw order; `leg_order` is the position, from 1)
+  and `candidates` (`FundingCandidate`, every candidate in draw order; `skip_reason=None` for a leg). Skip reasons:
+  `same_subsidy_as_primary` before the secondary was found, `not_needed` after it (V1 never adds a third budget).
+  Amounts must be ints of cents, the legs must sum to `total_price_cents`, and the candidates without a skip reason
+  must be the legs' budgets in the same order, or the event is dropped.
+* `subsidy_expiration` takes the subsidy record's ISO 8601 string or a datetime, and is always sent as UTC
+  `YYYY-MM-DDTHH:MM:SSZ` (null if the subsidy never expires).
 
 ## Gotchas
 
 * **`[MultiPlanFundingEventNotSent]` is not a Segment outage alert.** It means a bug on our side, such as a refused
   payload. `track_event()` catches and logs its own errors, without the event name, so it never reaches that log line.
+* **`primary_spend_available_after_cents` must be a fresh read after commit**, and it is a required input, never
+  derived. Leg 1 is the primary's spend available by construction, so only a fresh read catches a plan built on stale
+  data (K-02 alerts when it is above 0; a refund landing right after commit is benign). Clear the request cache
+  first: `clear_cached_subsidy_record()` for the record; `aggregates_for_policy()` has no clear helper yet.
+* **The fresh read is outside the helper's safety net**: `aggregates_for_policy()` raises `HTTPError` when the
+  Subsidy API fails. Guard it too, so neither the read nor the event can fail a committed redemption.
 * `track_event()` only queues the event for analytics-python's background thread, so a Segment outage loses it
   silently. Acceptable here: these events are analytics, and the split tables are the system of record.
