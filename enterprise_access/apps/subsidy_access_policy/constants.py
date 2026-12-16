@@ -26,6 +26,42 @@ class SegmentEvents:
 
     SUBSIDY_ACCESS_POLICY_CREATED = 'edx.server.enterprise-access.enrollment-lifecycle.subsidy-access-policy.created'
     SUBSIDY_ACCESS_POLICY_REDEEMED = 'edx.server.enterprise-access.enrollment-lifecycle.subsidy-access-policy.redeemed'
+    # Multi-plan funding (tech spec KD-8). Provisional names: final names and properties are OQ-22.
+    MULTI_PLAN_FUNDING_FUNDED = 'edx.server.enterprise-access.multi-plan-funding.funded'
+    MULTI_PLAN_FUNDING_REJECTED = 'edx.server.enterprise-access.multi-plan-funding.rejected'
+
+
+class MultiPlanFundingRejectReasons:
+    """
+    Why the multi-plan split planner could not fund an enrollment from two budgets.
+
+    Sent only as the ``reason_code`` of the Segment ``rejected`` event; the learner always sees
+    ``not_enough_value_in_subsidy``.
+    """
+
+    # No candidate budget, or no candidate on a second subsidy.
+    NO_ELIGIBLE_SECONDARY = 'no_eligible_secondary'
+    # The secondary's spend available can't cover what the primary leaves (price - leg 1).
+    INSUFFICIENT_COMBINED_BALANCE = 'insufficient_combined_balance'
+    # A leg breaks its own budget's per-learner spend limit.
+    LEARNER_SPEND_LIMIT = 'learner_spend_limit'
+
+    ALL = (NO_ELIGIBLE_SECONDARY, INSUFFICIENT_COMBINED_BALANCE, LEARNER_SPEND_LIMIT)
+
+
+class MultiPlanFundingSkipReasons:
+    """
+    Why the split planner passed over a candidate budget.
+
+    Sent per candidate in the Segment ``funded`` event. A chosen candidate (a leg) has no skip reason.
+    """
+
+    # Before the secondary was found: on the same subsidy as the primary, so it shares the primary's balance.
+    SAME_SUBSIDY_AS_PRIMARY = 'same_subsidy_as_primary'
+    # After the secondary was found: the plan already has its two legs, and V1 never adds a third.
+    NOT_NEEDED = 'not_needed'
+
+    ALL = (SAME_SUBSIDY_AS_PRIMARY, NOT_NEEDED)
 
 
 # Configure the priority of each policy type here.  When given multiple redeemable policies to select for redemption,
