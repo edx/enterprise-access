@@ -8,7 +8,11 @@ from django.conf import settings
 
 from enterprise_access.apps.api_client.base_oauth import BaseOAuthClient
 from enterprise_access.apps.api_client.base_user import BaseUserApiClient
-from enterprise_access.apps.api_client.exceptions import APIClientException, safe_error_response_content
+from enterprise_access.apps.api_client.exceptions import (
+    APIClientException,
+    RenewalProcessingError,
+    safe_error_response_content
+)
 
 logger = logging.getLogger(__name__)
 
@@ -364,7 +368,8 @@ class LicenseManagerApiClient(BaseOAuthClient):
             dict: Response from the license manager API
 
         Raises:
-            APIClientException: If the API call fails
+            RenewalProcessingError: If License Manager refuses to process the renewal (409 or 422)
+            APIClientException: If the API call fails otherwise
         """
         endpoint = f'{self.subscription_plan_renewal_provisioning_endpoint}{renewal_id}/process/'
 
@@ -379,7 +384,10 @@ class LicenseManagerApiClient(BaseOAuthClient):
                 safe_error_response_content(exc),
                 exc,
             )
-            raise APIClientException(
+            exception_class = APIClientException
+            if exc.response is not None and exc.response.status_code in (409, 422):
+                exception_class = RenewalProcessingError
+            raise exception_class(
                 f'Could not process subscription plan renewal {renewal_id}',
                 exc,
             ) from exc

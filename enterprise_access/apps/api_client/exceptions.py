@@ -33,6 +33,14 @@ class APIClientException(Exception):
         super().__init__(self.message)
 
 
+class RenewalProcessingError(APIClientException):
+    """
+    License Manager refused to process a subscription plan renewal (409 or 422), e.g. because the renewed plan
+    has more learners than renewed licenses. Retrying won't help: the renewal needs a manual fix.
+    """
+    code = 'renewal_processing_error'
+
+
 class FetchGroupMembersConflictingParamsException(Exception):
     """
     An exception indicating that a subsidy request cannot be created.
