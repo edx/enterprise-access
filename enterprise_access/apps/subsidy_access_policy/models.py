@@ -218,6 +218,15 @@ class SubsidyAccessPolicy(TimeStampedModel):
             "The date and time when this policy is considered retired."
         )
     )
+    is_multi_plan_eligible = models.BooleanField(
+        default=False,
+        # Keeps the column's database default, so pods still on the old code can insert rows during a deploy.
+        db_default=False,
+        help_text=(
+            "Set to TRUE to let this budget fund part of an enrollment that one budget can't pay alone "
+            "(multi-plan funding). Only used while multi-plan funding is on for the customer."
+        ),
+    )
     learner_credit_request_config = models.OneToOneField(
         'subsidy_request.LearnerCreditRequestConfiguration',
         related_name="learner_credit_config",

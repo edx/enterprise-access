@@ -304,6 +304,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
             'active': True,
             'retired': False,
             'retired_at': None,
+            'is_multi_plan_eligible': False,
             'catalog_uuid': str(self.redeemable_policy.catalog_uuid),
             'display_name': self.redeemable_policy.display_name,
             'description': 'A generic description',
@@ -403,6 +404,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
                 'active': True,
                 'retired': False,
                 'retired_at': None,
+                'is_multi_plan_eligible': False,
                 'catalog_uuid': str(self.non_redeemable_policy.catalog_uuid),
                 'display_name': self.non_redeemable_policy.display_name,
                 'description': 'A generic description',
@@ -438,6 +440,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
                 'active': True,
                 'retired': False,
                 'retired_at': None,
+                'is_multi_plan_eligible': False,
                 'catalog_uuid': str(self.redeemable_policy.catalog_uuid),
                 'display_name': self.redeemable_policy.display_name,
                 'description': 'A generic description',
@@ -549,6 +552,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
             'active': False,
             'retired': False,
             'retired_at': None,
+            'is_multi_plan_eligible': False,
             'catalog_uuid': str(self.redeemable_policy.catalog_uuid),
             'display_name': self.redeemable_policy.display_name,
             'description': 'A generic description',
@@ -666,6 +670,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
             'active': policy_for_edit.active,
             'retired': policy_for_edit.retired,
             'retired_at': policy_for_edit.retired_at,
+            'is_multi_plan_eligible': False,
             'catalog_uuid': str(policy_for_edit.catalog_uuid),
             'display_name': policy_for_edit.display_name,
             'description': policy_for_edit.description,
@@ -796,6 +801,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
             'created': '1970-01-01 12:00:00Z',
             'modified': '1970-01-01 12:00:00Z',
             'nonsense_key': 'ship arriving too late to save a drowning witch',
+            'is_multi_plan_eligible': True,
         },
     )
     def test_update_views_fields_disallowed_for_update(self, request_payload):
@@ -836,6 +842,47 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
             response.json(),
             {'non_field_errors': [f'Field(s) are not updatable: {expected_unknown_keys}']},
         )
+
+    @ddt.data(
+        # An opted-in budget, read by each role that can read budgets.
+        {'role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'is_multi_plan_eligible': True},
+        {'role': SYSTEM_ENTERPRISE_LEARNER_ROLE, 'is_multi_plan_eligible': True},
+        {'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'is_multi_plan_eligible': True},
+        # A budget that isn't opted in.
+        {'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'is_multi_plan_eligible': False},
+    )
+    @ddt.unpack
+    def test_list_and_detail_views_show_is_multi_plan_eligible(self, role, is_multi_plan_eligible):
+        """
+        The list and detail views return the budget's multi-plan opt-in.
+        """
+        self.set_jwt_cookie([{'system_wide_role': role, 'context': str(TEST_ENTERPRISE_UUID)}])
+        policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+            enterprise_customer_uuid=self.enterprise_uuid,
+            spend_limit=1,
+            active=True,
+            is_multi_plan_eligible=is_multi_plan_eligible,
+        )
+
+        detail_response = self.client.get(
+            reverse('api:v1:subsidy-access-policies-detail', kwargs={'uuid': str(policy.uuid)}),
+        )
+        list_response = self.client.get(
+            reverse('api:v1:subsidy-access-policies-list'),
+            {'enterprise_customer_uuid': str(self.enterprise_uuid)},
+        )
+
+        assert detail_response.status_code == status.HTTP_200_OK
+        assert detail_response.json()['is_multi_plan_eligible'] is is_multi_plan_eligible
+        assert list_response.status_code == status.HTTP_200_OK
+        values_by_uuid = {
+            result['uuid']: result['is_multi_plan_eligible'] for result in list_response.json()['results']
+        }
+        assert values_by_uuid == {
+            str(policy.uuid): is_multi_plan_eligible,
+            str(self.redeemable_policy.uuid): False,
+            str(self.non_redeemable_policy.uuid): False,
+        }
 
     @ddt.data(
         {
@@ -1082,6 +1129,39 @@ class TestAdminPolicyCreateView(CRUDViewTestMixin, APITestWithMocks):
             expected_response["late_redemption_allowed_until"] = None
             expected_response["is_late_redemption_allowed"] = False
             assert response_json == expected_response
+
+    @ddt.data(
+        # Asks to opt the new budget in: ignored.
+        {'requested_value': True},
+        # Asks for the default.
+        {'requested_value': False},
+    )
+    @ddt.unpack
+    def test_create_view_ignores_is_multi_plan_eligible(self, requested_value):
+        """
+        A new budget starts out of the multi-plan pool even if the create request sends ``is_multi_plan_eligible``.
+        """
+        self.set_jwt_cookie([
+            {'system_wide_role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': str(TEST_ENTERPRISE_UUID)},
+        ])
+        payload = {
+            'policy_type': PolicyTypes.PER_LEARNER_SPEND_CREDIT,
+            'display_name': 'created policy',
+            'description': 'test description',
+            'active': True,
+            'enterprise_customer_uuid': str(TEST_ENTERPRISE_UUID),
+            'catalog_uuid': str(uuid4()),
+            'subsidy_uuid': str(uuid4()),
+            'access_method': AccessMethods.DIRECT,
+            'per_learner_spend_limit': 30000,
+            'is_multi_plan_eligible': requested_value,
+        }
+
+        response = self.client.post(SUBSIDY_ACCESS_POLICY_LIST_ENDPOINT, payload)
+
+        assert response.status_code == status.HTTP_201_CREATED
+        created_policy = SubsidyAccessPolicy.objects.get(uuid=response.json()['uuid'])
+        assert created_policy.is_multi_plan_eligible is False
 
 
 @ddt.ddt

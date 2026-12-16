@@ -258,6 +258,7 @@ class PerLearnerSpendCreditAccessPolicy(DjangoQLSearchMixin, BaseSubsidyAccessPo
     )
     history_list_display = BaseSubsidyAccessPolicyMixin.history_list_display + (
         'per_learner_spend_limit_dollars',
+        'is_multi_plan_eligible',
     )
     readonly_fields = BaseSubsidyAccessPolicyMixin.readonly_fields + (
         'per_learner_spend_limit_dollars',
@@ -285,6 +286,8 @@ class PerLearnerSpendCreditAccessPolicy(DjangoQLSearchMixin, BaseSubsidyAccessPo
                     'catalog_uuid',
                     'subsidy_uuid',
                     'learner_credit_request_config',
+                    # Only per-learner spend budgets can fund part of a multi-plan enrollment.
+                    'is_multi_plan_eligible',
                     'late_redemption_allowed_until',
                     'created',
                     'modified',

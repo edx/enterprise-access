@@ -10,17 +10,40 @@ import ddt
 from django.contrib.admin.models import ADDITION, LogEntry
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import Permission
+from django.http import HttpRequest
 from django.test import TestCase
 from django.urls import resolve, reverse
 from django.utils import timezone
 
 from ...core.tests.factories import UserFactory
 from ..admin import ForcedPolicyRedemptionAdmin, ForcedPolicyRedemptionForm
+from ..admin import PerLearnerSpendCreditAccessPolicy as PerLearnerSpendCreditAccessPolicyAdmin
 from ..admin.forms import BulkForcedPolicyRedemptionForm
 from ..admin.utils import UrlNames
 from ..api import GEAG_DATETIME_FMT
-from ..models import ForcedPolicyRedemption
+from ..models import ForcedPolicyRedemption, PerLearnerSpendCreditAccessPolicy
 from .factories import ForcedPolicyRedemptionFactory, PerLearnerSpendCapLearnerCreditAccessPolicyFactory
+
+
+class PerLearnerSpendCreditAccessPolicyAdminTests(TestCase):
+    """
+    Tests for the per-learner spend budget admin.
+    """
+    def setUp(self):
+        super().setUp()
+        self.policy_admin = PerLearnerSpendCreditAccessPolicyAdmin(PerLearnerSpendCreditAccessPolicy, AdminSite())
+        self.request = HttpRequest()
+
+    def test_is_multi_plan_eligible_is_editable(self):
+        """
+        Operators can opt a budget in to or out of multi-plan funding in Django admin, on new and existing budgets.
+        """
+        policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory()
+
+        for instance in (None, policy):
+            assert 'is_multi_plan_eligible' in self.policy_admin.get_form(self.request, instance).base_fields
+            assert 'is_multi_plan_eligible' not in self.policy_admin.get_readonly_fields(self.request, instance)
+        assert 'is_multi_plan_eligible' in self.policy_admin.history_list_display
 
 
 class ForcedPolicyRedemptionAdminTests(TestCase):
