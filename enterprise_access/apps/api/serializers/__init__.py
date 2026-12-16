@@ -73,6 +73,8 @@ from .subsidy_access_policy import (
     SubsidyAccessPolicyCRUDSerializer,
     SubsidyAccessPolicyDeleteRequestSerializer,
     SubsidyAccessPolicyListRequestSerializer,
+    SubsidyAccessPolicyMultiPlanFundingErrorResponseSerializer,
+    SubsidyAccessPolicyMultiPlanFundingRequestSerializer,
     SubsidyAccessPolicyRedeemableResponseSerializer,
     SubsidyAccessPolicyRedeemRequestSerializer,
     SubsidyAccessPolicyRedemptionRequestSerializer,
