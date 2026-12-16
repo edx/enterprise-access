@@ -95,6 +95,7 @@ PROJECT_APPS = (
     'enterprise_access.apps.pathway_eval',
     'enterprise_access.apps.pathways',
     'enterprise_access.apps.personalized_search',
+    'enterprise_access.apps.reseller_activations',
 )
 
 INSTALLED_APPS += THIRD_PARTY_APPS
