@@ -1,0 +1,51 @@
+# Multi-plan learner credit funding: Segment events
+
+Introduced for **ENT-12441** (epic ENT-12102, tech spec KD-8). Two Segment events measure multi-plan funding: one
+enrollment paid from two learner credit budgets (a *split*). The property list is in `docs/segment_events.rst`.
+
+**Provisional.** The names (`edx.server.enterprise-access.multi-plan-funding.funded` / `.rejected`, in
+`SegmentEvents`) and properties are assumed until OQ-22 (Data) confirms them. `funded`'s payload is not defined yet.
+
+**Nothing sends them yet.** [ENT-12440](https://2u-internal.atlassian.net/browse/ENT-12440), the redeem flow, owns
+what is left of ENT-12441: sending both events, and reading `funded`'s `primary_spend_available_after_cents` fresh
+after the split commits (AC2).
+
+## When each event is sent
+
+| Event | Sent | Not sent |
+|---|---|---|
+| `funded` | Once, when the split redemption commits at redeem (spec runtime flow step 7) | A split that reconciliation settles later; the warehouse split tables cover it |
+| `rejected` | When redeem-time planning rejects a split (OQ-22) | From can-redeem, which runs on every page view (unless OQ-29 changes this, adding `evaluation_context`) |
+
+The learner never sees the reject reason: redeem still answers `not_enough_value_in_subsidy`.
+
+## Sending one
+
+`subsidy_access_policy/multi_plan_events.py` takes plain dataclasses, not split-planner types, so the planner
+(ENT-12430) maps its result onto them:
+
+```python
+from enterprise_access.apps.subsidy_access_policy.constants import MultiPlanFundingRejectReasons
+from enterprise_access.apps.subsidy_access_policy.multi_plan_events import (
+    MultiPlanRejectedEvent, send_multi_plan_funding_event,
+)
+
+send_multi_plan_funding_event(MultiPlanRejectedEvent(
+    enterprise_customer_uuid=..., lms_user_id=..., content_key=...,
+    reason_code=MultiPlanFundingRejectReasons.INSUFFICIENT_COMBINED_BALANCE,
+    evaluated_budget_uuids=[...],  # in the order the planner evaluated them
+))
+```
+
+* `send_multi_plan_funding_event()` **never raises**. A payload the builder refuses (e.g. an unknown reason code), or
+  any other unexpected error, is logged as an error with the prefix `[MultiPlanFundingEventNotSent]`, and the event is
+  dropped.
+* Reason codes (`MultiPlanFundingRejectReasons`) and skip reasons (`MultiPlanFundingSkipReasons`) are constants in
+  `subsidy_access_policy/constants.py`, for the planner to reuse.
+
+## Gotchas
+
+* **`[MultiPlanFundingEventNotSent]` is not a Segment outage alert.** It means a bug on our side, such as a refused
+  payload. `track_event()` catches and logs its own errors, without the event name, so it never reaches that log line.
+* `track_event()` only queues the event for analytics-python's background thread, so a Segment outage loses it
+  silently. Acceptable here: these events are analytics, and the split tables are the system of record.

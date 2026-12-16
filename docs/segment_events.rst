@@ -77,3 +77,30 @@ All events for ``subsidy_request.SubsidyRequestCustomerConfiguration`` contain t
 - **subsidy_type**: The subisdy type that can be requested
 
 - **changed_by_lms_user_id**: The LMS user id of the user that changed this configuration
+
+
+Multi-plan learner credit funding
+---------------------------------
+
+**Provisional:** the names and properties below are assumed until OQ-22 (multi-plan funding tech spec) confirms
+them, and nothing sends these events yet. Unlike the events above, the names don't follow the
+``[model]-lifecycle`` pattern. Details: ``docs/references/multi_plan_funding_events.md``.
+
+* edx.server.enterprise-access.multi-plan-funding.funded - emitted when an enrollment paid from two learner credit
+  budgets (a split) commits (name reserved; its payload is not defined yet)
+* edx.server.enterprise-access.multi-plan-funding.rejected - emitted when redeem-time planning rejects a split; never
+  from can-redeem
+
+UUIDs are strings. Both events contain these properties (``funded``'s others are not defined yet):
+
+- **enterprise_customer_uuid**: The UUID of the enterprise customer
+
+- **lms_user_id**: The LMS user id of the learner
+
+- **content_key**: The key of the content being redeemed
+
+``rejected`` also contains:
+
+- **reason_code**: ``no_eligible_secondary``, ``insufficient_combined_balance`` or ``learner_spend_limit``
+
+- **evaluated_budget_uuids**: The UUIDs of the budgets the planner evaluated, in evaluation order
