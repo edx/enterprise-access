@@ -408,6 +408,15 @@ class LearnerContentAssignment(TimeStampedModel):
             "This may be null at time of creation."
         ),
     )
+    suppress_email = models.BooleanField(
+        default=False,
+        # Keeps the column's database default, so pods still on the old code can insert rows during a deploy.
+        db_default=False,
+        help_text=(
+            "True when the admin chose not to email the learner about this assignment when it was last allocated. "
+            "The learner is then sent neither the new-assignment email nor admin-requested reminders."
+        ),
+    )
 
     history = HistoricalRecords()
 
