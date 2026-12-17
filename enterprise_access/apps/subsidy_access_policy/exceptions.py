@@ -58,7 +58,7 @@ class SubsidyAPIHTTPError(requests.exceptions.HTTPError):
         Returns:
             requests.models.Response or None.
         """
-        return self.__cause__.response  # pylint: disable=no-member
+        return self.__cause__.response
 
     def error_payload(self):
         """

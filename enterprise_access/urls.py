@@ -53,7 +53,7 @@ urlpatterns = oauth2_urlpatterns + make_docs_urls(api_info) + [
     path('api/schema/redoc/', spec_redoc_view.as_view(url_name='schema'), name='redoc'),
 ]
 
-if settings.DEBUG and os.environ.get('ENABLE_DJANGO_TOOLBAR', False):  # pragma: no cover
+if settings.DEBUG and os.environ.get('ENABLE_DJANGO_TOOLBAR'):  # pragma: no cover
     # Disable pylint import error because we don't install django-debug-toolbar
     # for CI build
     import debug_toolbar

@@ -14,6 +14,7 @@ Reference notes on specific features. These are Markdown files, read on GitHub r
 - `Learner Credit top-ups <learner_credit_top_ups.md>`_
 - `Multi-license tie breaking <multi_license_tie_breaking.md>`_
 - `Multi-plan learner credit funding: on/off controls <multi_plan_funding_gates.md>`_
+- `Multi-plan learner credit funding: Segment events <multi_plan_funding_events.md>`_
 - `Personalized Search (chat) <personalized_search.md>`_
 - `Personalized Search Segment events <personalized_search_events.md>`_
 - `Personalized Search utf8mb4 migration runbook <personalized_search_utf8mb4_runbook.md>`_

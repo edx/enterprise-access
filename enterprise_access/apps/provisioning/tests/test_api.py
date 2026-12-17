@@ -151,6 +151,7 @@ class TestAssociateAcademyWithCatalog(TestCase):
         )
 
 
+@ddt.ddt
 class TestGetCreateAdmins(TestCase):
     """
     Tests for the ``get_or_create_enterprise_admin_users()`` function.
@@ -256,35 +257,49 @@ class TestGetCreateAdmins(TestCase):
             TEST_ENTERPRISE_UUID, 'new-admin@example.com'
         )
 
+    @ddt.data(
+        # A 404 means the user doesn't exist yet, so a *pending* admin record is created instead.
+        {'status_code': status.HTTP_404_NOT_FOUND, 'expect_pending_admin': True},
+        # Any other error skips that email: no pending admin, nothing reported as created, nothing raised.
+        {'status_code': status.HTTP_500_INTERNAL_SERVER_ERROR, 'expect_pending_admin': False},
+    )
+    @ddt.unpack
     @mock.patch.object(provisioning_api, 'LmsApiClient', autospec=True)
-    def test_create_admin_not_found_error_handled(self, mock_client_class):
+    def test_create_admin_api_client_error_handled(self, mock_client_class, status_code, expect_pending_admin):
         """
-        Tests that we try to create a pending admin record if a 404 is returned
-        when attempting to create the *concrete* admin record.
+        Tests how an ``APIClientException`` from creating the *concrete* admin record is handled:
+        a 404 falls back to creating a pending admin record, any other status skips the email.
         """
         mock_client = mock_client_class.return_value
         mock_client.get_enterprise_admin_users.return_value = []
 
         def raise_api_client_exception(*args, **kwargs):
-            exc = requests.exceptions.HTTPError('no user found')
-            exc.response = mock.MagicMock(status_code=status.HTTP_404_NOT_FOUND)
+            exc = requests.exceptions.HTTPError('create admin failed')
+            exc.response = mock.MagicMock(status_code=status_code)
             raise APIClientException('Failed to create admin user', exc) from exc
 
         mock_client.create_enterprise_admin_user.side_effect = raise_api_client_exception
 
         requested_user_emails = ['new-admin@example.com']
-        provisioning_api.get_or_create_enterprise_admin_users(
+        result = provisioning_api.get_or_create_enterprise_admin_users(
             TEST_ENTERPRISE_UUID,
             requested_user_emails,
         )
 
+        self.assertEqual(result, {
+            'created_admins': [{'user_email': 'new-admin@example.com'}] if expect_pending_admin else [],
+            'existing_admins': [],
+        })
         mock_client.get_enterprise_admin_users.assert_called_once_with(TEST_ENTERPRISE_UUID)
         mock_client.create_enterprise_admin_user.assert_called_once_with(
             TEST_ENTERPRISE_UUID, 'new-admin@example.com',
         )
-        mock_client.create_enterprise_pending_admin_user.assert_called_once_with(
-            TEST_ENTERPRISE_UUID, 'new-admin@example.com',
-        )
+        if expect_pending_admin:
+            mock_client.create_enterprise_pending_admin_user.assert_called_once_with(
+                TEST_ENTERPRISE_UUID, 'new-admin@example.com',
+            )
+        else:
+            mock_client.create_enterprise_pending_admin_user.assert_not_called()
 
 
 class TestGetCreateCustomer(TestCase):

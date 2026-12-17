@@ -654,6 +654,12 @@ rules.add_perm(
     has_policy_admin_or_operator_access,
 )
 
+# Opting a budget in to or out of multi-plan funding. Same roles as allocation; its own permission to narrow later.
+rules.add_perm(
+    constants.SUBSIDY_ACCESS_POLICY_MULTI_PLAN_WRITE_PERMISSION,
+    has_policy_admin_or_operator_access,
+)
+
 # Grants permission to acknowledge assignments if the user is linked to the enterprise customer
 # associated with the content assignment configuration.
 rules.add_perm(

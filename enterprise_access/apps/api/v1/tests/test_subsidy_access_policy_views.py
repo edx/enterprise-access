@@ -9,15 +9,21 @@ from unittest.mock import call, patch
 from uuid import UUID, uuid4
 
 import ddt
+import factory
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from edx_django_utils.cache import RequestCache
+from edx_toggles.toggles.testutils import override_waffle_switch
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ConnectTimeout, HTTPError, ReadTimeout, SSLError
 from rest_framework import status
 from rest_framework.reverse import reverse
 
 from enterprise_access.apps.api.serializers import SubsidyAccessPolicyCreditsAvailableResponseSerializer
-from enterprise_access.apps.api.v1.views.subsidy_access_policy import SubsidyAPIUnavailableException
+from enterprise_access.apps.api.v1.views.subsidy_access_policy import (
+    SubsidyAccessPolicyRedeemViewset,
+    SubsidyAPIUnavailableException
+)
 from enterprise_access.apps.api_client.tests.test_utils import MockResponse
 from enterprise_access.apps.content_assignments.constants import (
     AssignmentAutomaticExpiredReason,
@@ -28,6 +34,7 @@ from enterprise_access.apps.content_assignments.tests.factories import (
     LearnerContentAssignmentFactory
 )
 from enterprise_access.apps.core.constants import (
+    ALL_ACCESS_CONTEXT,
     SYSTEM_ENTERPRISE_ADMIN_ROLE,
     SYSTEM_ENTERPRISE_LEARNER_ROLE,
     SYSTEM_ENTERPRISE_OPERATOR_ROLE
@@ -61,6 +68,11 @@ from enterprise_access.apps.subsidy_access_policy.tests.factories import (
 from enterprise_access.apps.subsidy_access_policy.utils import create_idempotency_key_for_transaction
 from enterprise_access.apps.subsidy_request.constants import SubsidyRequestStates
 from enterprise_access.apps.subsidy_request.models import LearnerCreditRequest, LearnerCreditRequestConfiguration
+from enterprise_access.apps.subsidy_request.tests.factories import (
+    LearnerCreditRequestConfigurationFactory,
+    SubsidyRequestCustomerConfigurationFactory
+)
+from enterprise_access.toggles import MULTI_PLAN_FUNDING
 from test_utils import TEST_ENTERPRISE_GROUP_UUID, TEST_USER_RECORD, APITestWithMocks
 
 SUBSIDY_ACCESS_POLICY_LIST_ENDPOINT = reverse('api:v1:subsidy-access-policies-list')
@@ -304,6 +316,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
             'active': True,
             'retired': False,
             'retired_at': None,
+            'is_multi_plan_eligible': False,
             'catalog_uuid': str(self.redeemable_policy.catalog_uuid),
             'display_name': self.redeemable_policy.display_name,
             'description': 'A generic description',
@@ -403,6 +416,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
                 'active': True,
                 'retired': False,
                 'retired_at': None,
+                'is_multi_plan_eligible': False,
                 'catalog_uuid': str(self.non_redeemable_policy.catalog_uuid),
                 'display_name': self.non_redeemable_policy.display_name,
                 'description': 'A generic description',
@@ -438,6 +452,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
                 'active': True,
                 'retired': False,
                 'retired_at': None,
+                'is_multi_plan_eligible': False,
                 'catalog_uuid': str(self.redeemable_policy.catalog_uuid),
                 'display_name': self.redeemable_policy.display_name,
                 'description': 'A generic description',
@@ -549,6 +564,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
             'active': False,
             'retired': False,
             'retired_at': None,
+            'is_multi_plan_eligible': False,
             'catalog_uuid': str(self.redeemable_policy.catalog_uuid),
             'display_name': self.redeemable_policy.display_name,
             'description': 'A generic description',
@@ -666,6 +682,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
             'active': policy_for_edit.active,
             'retired': policy_for_edit.retired,
             'retired_at': policy_for_edit.retired_at,
+            'is_multi_plan_eligible': False,
             'catalog_uuid': str(policy_for_edit.catalog_uuid),
             'display_name': policy_for_edit.display_name,
             'description': policy_for_edit.description,
@@ -796,6 +813,7 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
             'created': '1970-01-01 12:00:00Z',
             'modified': '1970-01-01 12:00:00Z',
             'nonsense_key': 'ship arriving too late to save a drowning witch',
+            'is_multi_plan_eligible': True,
         },
     )
     def test_update_views_fields_disallowed_for_update(self, request_payload):
@@ -836,6 +854,47 @@ class TestAuthenticatedPolicyCRUDViews(CRUDViewTestMixin, APITestWithMocks):
             response.json(),
             {'non_field_errors': [f'Field(s) are not updatable: {expected_unknown_keys}']},
         )
+
+    @ddt.data(
+        # An opted-in budget, read by each role that can read budgets.
+        {'role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'is_multi_plan_eligible': True},
+        {'role': SYSTEM_ENTERPRISE_LEARNER_ROLE, 'is_multi_plan_eligible': True},
+        {'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'is_multi_plan_eligible': True},
+        # A budget that isn't opted in.
+        {'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'is_multi_plan_eligible': False},
+    )
+    @ddt.unpack
+    def test_list_and_detail_views_show_is_multi_plan_eligible(self, role, is_multi_plan_eligible):
+        """
+        The list and detail views return the budget's multi-plan opt-in.
+        """
+        self.set_jwt_cookie([{'system_wide_role': role, 'context': str(TEST_ENTERPRISE_UUID)}])
+        policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+            enterprise_customer_uuid=self.enterprise_uuid,
+            spend_limit=1,
+            active=True,
+            is_multi_plan_eligible=is_multi_plan_eligible,
+        )
+
+        detail_response = self.client.get(
+            reverse('api:v1:subsidy-access-policies-detail', kwargs={'uuid': str(policy.uuid)}),
+        )
+        list_response = self.client.get(
+            reverse('api:v1:subsidy-access-policies-list'),
+            {'enterprise_customer_uuid': str(self.enterprise_uuid)},
+        )
+
+        assert detail_response.status_code == status.HTTP_200_OK
+        assert detail_response.json()['is_multi_plan_eligible'] is is_multi_plan_eligible
+        assert list_response.status_code == status.HTTP_200_OK
+        values_by_uuid = {
+            result['uuid']: result['is_multi_plan_eligible'] for result in list_response.json()['results']
+        }
+        assert values_by_uuid == {
+            str(policy.uuid): is_multi_plan_eligible,
+            str(self.redeemable_policy.uuid): False,
+            str(self.non_redeemable_policy.uuid): False,
+        }
 
     @ddt.data(
         {
@@ -1082,6 +1141,262 @@ class TestAdminPolicyCreateView(CRUDViewTestMixin, APITestWithMocks):
             expected_response["late_redemption_allowed_until"] = None
             expected_response["is_late_redemption_allowed"] = False
             assert response_json == expected_response
+
+    @ddt.data(
+        # Asks to opt the new budget in: ignored.
+        {'requested_value': True},
+        # Asks for the default.
+        {'requested_value': False},
+    )
+    @ddt.unpack
+    def test_create_view_ignores_is_multi_plan_eligible(self, requested_value):
+        """
+        A new budget starts out of the multi-plan pool even if the create request sends ``is_multi_plan_eligible``.
+        """
+        self.set_jwt_cookie([
+            {'system_wide_role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': str(TEST_ENTERPRISE_UUID)},
+        ])
+        payload = {
+            'policy_type': PolicyTypes.PER_LEARNER_SPEND_CREDIT,
+            'display_name': 'created policy',
+            'description': 'test description',
+            'active': True,
+            'enterprise_customer_uuid': str(TEST_ENTERPRISE_UUID),
+            'catalog_uuid': str(uuid4()),
+            'subsidy_uuid': str(uuid4()),
+            'access_method': AccessMethods.DIRECT,
+            'per_learner_spend_limit': 30000,
+            'is_multi_plan_eligible': requested_value,
+        }
+
+        response = self.client.post(SUBSIDY_ACCESS_POLICY_LIST_ENDPOINT, payload)
+
+        assert response.status_code == status.HTTP_201_CREATED
+        created_policy = SubsidyAccessPolicy.objects.get(uuid=response.json()['uuid'])
+        assert created_policy.is_multi_plan_eligible is False
+
+
+@ddt.ddt
+class TestPolicyMultiPlanFundingView(CRUDViewTestMixin, APITestWithMocks):
+    """
+    Tests for ``PATCH /api/v1/subsidy-access-policies/{uuid}/multi-plan-funding/`` (ENT-12444).
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.setup_subsidy_mocks()
+        self.mock_subsidy_client.list_subsidy_transactions.return_value = {
+            'results': [], 'aggregates': {'total_quantity': 0},
+        }
+        # The switch's value is request-cached; see docs/architecture-patterns.md #33.
+        RequestCache.clear_all_namespaces()
+        self.addCleanup(RequestCache.clear_all_namespaces)
+        self.customer_config = SubsidyRequestCustomerConfigurationFactory(
+            enterprise_customer_uuid=TEST_ENTERPRISE_UUID,
+            subsidy_requests_enabled=False,
+            enable_multi_plan_funding=True,
+        )
+        self.policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+            enterprise_customer_uuid=TEST_ENTERPRISE_UUID,
+            spend_limit=3,
+            active=True,
+        )
+
+    def _url(self, policy_uuid):
+        return f'/api/v1/subsidy-access-policies/{policy_uuid}/multi-plan-funding/'  # As the admin portal calls it.
+
+    def _patch(
+        self, policy_uuid, body, role=SYSTEM_ENTERPRISE_ADMIN_ROLE, context=TEST_ENTERPRISE_UUID, switch_on=True,
+    ):
+        """Send the PATCH as ``role`` of the customer ``context``, with the global switch on or off."""
+        self.set_jwt_cookie([{'system_wide_role': role, 'context': str(context)}])
+        with override_waffle_switch(MULTI_PLAN_FUNDING, switch_on):
+            return self.client.patch(self._url(policy_uuid), body, format='json')
+
+    def _assert_unchanged(self, policy, expected_value, history_count=1):
+        policy.refresh_from_db()
+        assert policy.is_multi_plan_eligible is expected_value
+        assert policy.history.count() == history_count
+
+    @ddt.data(
+        # Admins and operators of the budget's customer may change it.
+        {'role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': TEST_ENTERPRISE_UUID, 'expected_status': 200},
+        {'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': TEST_ENTERPRISE_UUID, 'expected_status': 200},
+        # Learners, and admins or operators of another customer, may not.
+        {'role': SYSTEM_ENTERPRISE_LEARNER_ROLE, 'context': TEST_ENTERPRISE_UUID, 'expected_status': 403},
+        {'role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': uuid4(), 'expected_status': 403},
+        {'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': uuid4(), 'expected_status': 403},
+        # Nor may a role this service doesn't know.
+        {'role': 'some-other-role', 'context': TEST_ENTERPRISE_UUID, 'expected_status': 403},
+    )
+    @ddt.unpack
+    def test_permissions(self, role, context, expected_status):
+        """Only an enterprise admin or operator of the budget's customer can opt it in."""
+        response = self._patch(self.policy.uuid, {'is_multi_plan_eligible': True}, role=role, context=context)
+
+        assert response.status_code == expected_status
+        self.policy.refresh_from_db()
+        assert self.policy.is_multi_plan_eligible is (expected_status == status.HTTP_200_OK)
+
+    @ddt.data(
+        # This action.
+        {'method': 'patch', 'url_name': 'multi-plan-funding'},
+        # The policy's other detail endpoints, which share its permission check.
+        {'method': 'get', 'url_name': 'detail'},
+        {'method': 'put', 'url_name': 'detail'},
+        {'method': 'patch', 'url_name': 'detail'},
+        {'method': 'delete', 'url_name': 'detail'},
+    )
+    @ddt.unpack
+    def test_unknown_or_malformed_policy_uuid_is_403(self, method, url_name):
+        """
+        Even for an operator of every customer, it is the same answer as another customer's budget, so the response
+        doesn't reveal whether a budget exists.
+        """
+        self.set_jwt_cookie([{'system_wide_role': SYSTEM_ENTERPRISE_OPERATOR_ROLE, 'context': ALL_ACCESS_CONTEXT}])
+
+        for policy_uuid in (str(uuid4()), 'not-a-uuid'):
+            url = reverse(f'api:v1:subsidy-access-policies-{url_name}', kwargs={'uuid': policy_uuid})
+            assert getattr(self.client, method)(url).status_code == status.HTTP_403_FORBIDDEN
+
+    @ddt.data(
+        # The field is missing.
+        {'body': {}},
+        # Only another field is sent.
+        {'body': {'other_field': True}},
+        # Null.
+        {'body': {'is_multi_plan_eligible': None}},
+        # A string and a number, which DRF's own BooleanField accepts.
+        {'body': {'is_multi_plan_eligible': 'true'}},
+        {'body': {'is_multi_plan_eligible': 1}},
+        # Not a scalar.
+        {'body': {'is_multi_plan_eligible': []}},
+    )
+    @ddt.unpack
+    def test_invalid_body(self, body):
+        """The body must hold ``is_multi_plan_eligible`` as a JSON boolean."""
+        response = self._patch(self.policy.uuid, body)
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert 'is_multi_plan_eligible' in response.json()
+        self._assert_unchanged(self.policy, False)
+
+    @ddt.data(
+        # Global switch off, customer on.
+        {'switch_on': False, 'customer_on': True, 'has_config': True, 'requested_value': True},
+        {'switch_on': False, 'customer_on': True, 'has_config': True, 'requested_value': False},
+        # Switch on, customer off or without a configuration.
+        {'switch_on': True, 'customer_on': False, 'has_config': True, 'requested_value': True},
+        {'switch_on': True, 'customer_on': False, 'has_config': True, 'requested_value': False},
+        {'switch_on': True, 'customer_on': False, 'has_config': False, 'requested_value': True},
+    )
+    @ddt.unpack
+    def test_multi_plan_funding_off(self, switch_on, customer_on, has_config, requested_value):
+        """While multi-plan funding is off for the customer, neither opting in nor out is allowed (422)."""
+        stored_value = not requested_value
+        self.policy.is_multi_plan_eligible = stored_value
+        self.policy.save()
+        self.customer_config.enable_multi_plan_funding = customer_on
+        self.customer_config.save()
+        if not has_config:
+            self.customer_config.delete()
+
+        response = self._patch(self.policy.uuid, {'is_multi_plan_eligible': requested_value}, switch_on=switch_on)
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert response.json() == {
+            'error_code': 'multi_plan_funding_disabled',
+            'detail': 'Multi-plan funding is turned off for this enterprise customer.',
+        }
+        self._assert_unchanged(self.policy, stored_value, history_count=2)
+
+    @ddt.data(
+        # An enrollment-cap budget: only a per-learner spend budget can be a leg of a split.
+        {'policy_factory': PerLearnerEnrollmentCapLearnerCreditAccessPolicyFactory, 'overrides': {},
+         'expected_detail': 'Only per-learner spend budgets can be added to multi-plan funding.'},
+        # An assignment budget: likewise.
+        {'policy_factory': AssignedLearnerCreditAccessPolicyFactory,
+         'overrides': {'assignment_configuration': factory.SubFactory(
+             AssignmentConfigurationFactory, enterprise_customer_uuid=TEST_ENTERPRISE_UUID,
+         )},
+         'expected_detail': 'Only per-learner spend budgets can be added to multi-plan funding.'},
+        # A per-learner spend budget with Browse & Request on.
+        {'policy_factory': PerLearnerSpendCapLearnerCreditAccessPolicyFactory,
+         'overrides': {'learner_credit_request_config': factory.SubFactory(LearnerCreditRequestConfigurationFactory)},
+         'expected_detail': 'Budgets with Browse & Request turned on cannot be added to multi-plan funding.'},
+        # An inactive per-learner spend budget.
+        {'policy_factory': PerLearnerSpendCapLearnerCreditAccessPolicyFactory, 'overrides': {'active': False},
+         'expected_detail': 'Inactive or retired budgets cannot be added to multi-plan funding.'},
+        # A retired per-learner spend budget.
+        {'policy_factory': PerLearnerSpendCapLearnerCreditAccessPolicyFactory, 'overrides': {'retired': True},
+         'expected_detail': 'Inactive or retired budgets cannot be added to multi-plan funding.'},
+    )
+    @ddt.unpack
+    def test_ineligible_budget_can_only_opt_out(self, policy_factory, overrides, expected_detail):
+        """A budget that can't be a leg of a split can't be opted in (422), but one opted in earlier can opt out."""
+        policy = policy_factory(enterprise_customer_uuid=TEST_ENTERPRISE_UUID, **overrides)
+
+        opt_in_response = self._patch(policy.uuid, {'is_multi_plan_eligible': True})
+
+        assert opt_in_response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert opt_in_response.json() == {'error_code': 'budget_not_multi_plan_eligible', 'detail': expected_detail}
+        self._assert_unchanged(policy, False)
+        self._assert_can_opt_out(policy)
+
+    def test_eligible_budget_can_opt_out(self):
+        self._assert_can_opt_out(self.policy)
+
+    def _assert_can_opt_out(self, policy):
+        """Store the budget as opted in, then assert that the endpoint opts it out."""
+        policy.is_multi_plan_eligible = True
+        policy.save()
+
+        response = self._patch(policy.uuid, {'is_multi_plan_eligible': False})
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()['is_multi_plan_eligible'] is False
+        policy.refresh_from_db()
+        assert policy.is_multi_plan_eligible is False
+
+    @ddt.data(
+        # An admin of the budget's customer, in the admin portal.
+        {'role': SYSTEM_ENTERPRISE_ADMIN_ROLE},
+        # An operator.
+        {'role': SYSTEM_ENTERPRISE_OPERATOR_ROLE},
+    )
+    @ddt.unpack
+    def test_opt_in_returns_policy_and_records_history(self, role):
+        """Opting in returns the policy as the detail endpoint does, and the history row names the requesting user."""
+        response = self._patch(self.policy.uuid, {'is_multi_plan_eligible': True}, role=role)
+
+        assert response.status_code == status.HTTP_200_OK
+        detail_response = self.client.get(
+            reverse('api:v1:subsidy-access-policies-detail', kwargs={'uuid': str(self.policy.uuid)}),
+        )
+        assert response.json() == detail_response.json()
+        assert response.json()['is_multi_plan_eligible'] is True
+
+        self.policy.refresh_from_db()
+        assert self.policy.is_multi_plan_eligible is True
+        latest_record = self.policy.history.order_by('-history_id').first()
+        assert latest_record.is_multi_plan_eligible is True
+        assert latest_record.history_user == self.user
+        assert self.policy.history.count() == 2
+
+    def test_unauthenticated_is_401(self):
+        self.client.cookies.clear()
+        response = self.client.patch(self._url(self.policy.uuid), {'is_multi_plan_eligible': True}, format='json')
+
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
+        self._assert_unchanged(self.policy, False)
+
+    def test_unchanged_value_writes_no_history(self):
+        """Sending the value the budget already has succeeds without writing a history row."""
+        response = self._patch(self.policy.uuid, {'is_multi_plan_eligible': False})
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()['is_multi_plan_eligible'] is False
+        self._assert_unchanged(self.policy, False)
 
 
 @ddt.ddt
@@ -3009,6 +3324,175 @@ class TestSubsidyAccessPolicyCanRedeemView(BaseCanRedeemTestMixin, APITestWithMo
         # Reset current user to be non-staff
         self.user.is_staff = False
         self.user.save()
+
+
+# How a budget's subsidy answers its can_redeem call, which decides that budget's outcome in evaluate_policies().
+REDEEMABLE = 'redeemable'
+NO_BALANCE = 'no_balance'
+SUBSIDY_EXPIRED = 'subsidy_expired'
+SUBSIDY_CAN_REDEEM_PAYLOADS = {
+    REDEEMABLE: {'can_redeem': True, 'active': True},
+    NO_BALANCE: {'can_redeem': False, 'active': True},
+    SUBSIDY_EXPIRED: {'can_redeem': False, 'active': False},
+}
+
+
+@ddt.ddt
+class TestEvaluatePoliciesInOrder(BaseCanRedeemTestMixin, APITestWithMocks):
+    """
+    Tests for ``evaluate_policies_in_order()``, whose ordered ``(policy, reason)`` list of non-redeemable budgets is for
+    the multi-plan split planner, and for ``evaluate_policies()``, which groups that list by reason.
+
+    ``can_redeem()`` runs for real; only the remote calls (the mixin's class-level subsidy client mock, catalog and
+    metadata lookups) are mocked, so the subsidy client's calls are the remote calls the evaluation makes.
+    """
+    lms_user_id = 12345
+    content_key = 'course-v1:edX+Ordered101+3T2026'
+
+    def setUp(self):
+        super().setUp()
+        RequestCache.clear_all_namespaces()
+        self.addCleanup(RequestCache.clear_all_namespaces)
+        # The mixin patches SubsidyAccessPolicy.subsidy_client with one mock shared by every policy.
+        self.subsidy_client = SubsidyAccessPolicy.subsidy_client
+        self.mock_get_content_metadata.return_value = {
+            'content_uuid': str(uuid4()),
+            'content_key': self.content_key,
+            'source': 'edX',
+            'content_price': 5000,
+        }
+
+        # Four budgets, each on its own subsidy. Their subsidy expirations make the sort's order differ from the
+        # creation order and from the queryset's ``-created`` order, so the expected order below can only come
+        # from the order in which they were evaluated.
+        expiration_by_creation_index = [
+            '2031-01-01T00:00:00Z',
+            '2029-01-01T00:00:00Z',
+            '2032-01-01T00:00:00Z',
+            '2030-01-01T00:00:00Z',
+        ]
+        policies = [
+            PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+                enterprise_customer_uuid=self.enterprise_uuid,
+                spend_limit=500000,
+                per_learner_spend_limit=None,
+            )
+            for _ in expiration_by_creation_index
+        ]
+        self.subsidy_records = {
+            policy.subsidy_uuid: {'expiration_datetime': expiration, 'current_balance': 100000}
+            for policy, expiration in zip(policies, expiration_by_creation_index)
+        }
+        self.policies_in_evaluation_order = [policies[1], policies[3], policies[0], policies[2]]
+        self.subsidy_client.retrieve_subsidy.side_effect = (
+            lambda subsidy_uuid: self.subsidy_records[subsidy_uuid]
+        )
+
+        self.viewset = SubsidyAccessPolicyRedeemViewset(
+            action='can_redeem', kwargs={'enterprise_customer_uuid': self.enterprise_uuid},
+        )
+
+    def _set_outcomes(self, outcomes_in_evaluation_order):
+        """
+        Make each budget's subsidy answer can_redeem with the given outcome, by position in evaluation order.
+        """
+        payload_by_subsidy_uuid = {
+            str(policy.subsidy_uuid): {
+                **SUBSIDY_CAN_REDEEM_PAYLOADS[outcome],
+                'content_price': 5000,
+                'unit': 'usd_cents',
+                'all_transactions': [],
+            }
+            for policy, outcome in zip(self.policies_in_evaluation_order, outcomes_in_evaluation_order)
+        }
+        self.subsidy_client.can_redeem.side_effect = (
+            lambda subsidy_uuid, *args: payload_by_subsidy_uuid[str(subsidy_uuid)]
+        )
+
+    def _evaluate(self, evaluate):
+        """
+        Run ``evaluate``, a method of the viewset, as if in a fresh request, spying on each policy's can_redeem().
+
+        Returns the result, the subsidy client's calls (the remote calls made), and the policies can_redeem() ran on.
+        """
+        RequestCache.clear_all_namespaces()
+        self.subsidy_client.reset_mock()
+        with mock.patch.object(
+            PerLearnerSpendCreditAccessPolicy, 'can_redeem',
+            autospec=True, side_effect=PerLearnerSpendCreditAccessPolicy.can_redeem,
+        ) as spy_can_redeem:
+            result = evaluate(
+                self.enterprise_uuid, self.lms_user_id, self.content_key,
+                # Not under test here: skip the LMS lookup of the learner's link to the customer.
+                skip_customer_user_check=True,
+            )
+        evaluated_policies = [call_args.args[0] for call_args in spy_can_redeem.call_args_list]
+        return result, list(self.subsidy_client.mock_calls), evaluated_policies
+
+    def _by_index(self, indexes):
+        return [self.policies_in_evaluation_order[i] for i in indexes]
+
+    @ddt.data(
+        {
+            # One redeemable budget and three that are not, with two different reasons interleaved, so the
+            # grouped mapping alone can't tell that the expired budget was evaluated between the other two.
+            'outcomes': [NO_BALANCE, SUBSIDY_EXPIRED, REDEEMABLE, NO_BALANCE],
+            'expected_redeemable': [2],
+            'expected_grouped': [(REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY, [0, 3]), (REASON_SUBSIDY_EXPIRED, [1])],
+            'expected_ordered': [
+                (0, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+                (1, REASON_SUBSIDY_EXPIRED),
+                (3, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+            ],
+        },
+        {
+            # Every budget can redeem: nothing is listed.
+            'outcomes': [REDEEMABLE, REDEEMABLE, REDEEMABLE, REDEEMABLE],
+            'expected_redeemable': [0, 1, 2, 3],
+            'expected_grouped': [],
+            'expected_ordered': [],
+        },
+        {
+            # No budget can redeem: every budget is listed, in evaluation order.
+            'outcomes': [SUBSIDY_EXPIRED, NO_BALANCE, NO_BALANCE, SUBSIDY_EXPIRED],
+            'expected_redeemable': [],
+            'expected_grouped': [(REASON_SUBSIDY_EXPIRED, [0, 3]), (REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY, [1, 2])],
+            'expected_ordered': [
+                (0, REASON_SUBSIDY_EXPIRED),
+                (1, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+                (2, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+                (3, REASON_SUBSIDY_EXPIRED),
+            ],
+        },
+    )
+    @ddt.unpack
+    def test_ordered_reasons(self, outcomes, expected_redeemable, expected_grouped, expected_ordered):
+        """
+        The ordered list holds the non-redeemable budgets in evaluation order with their reasons.
+        evaluate_policies() groups them by reason, with the same redeemable budgets and remote calls.
+        """
+        self._set_outcomes(outcomes)
+
+        (redeemable, ordered), remote_calls, evaluated_policies = self._evaluate(
+            self.viewset.evaluate_policies_in_order,
+        )
+        (grouped_redeemable, grouped), grouped_remote_calls, _ = self._evaluate(self.viewset.evaluate_policies)
+
+        assert redeemable == grouped_redeemable == self._by_index(expected_redeemable)
+        assert ordered == [
+            (self.policies_in_evaluation_order[index], reason) for index, reason in expected_ordered
+        ]
+        # Including the order of the reason buckets, which decides the order of the response's reasons.
+        assert list(grouped.items()) == [
+            (reason, self._by_index(indexes)) for reason, indexes in expected_grouped
+        ]
+
+        # can_redeem() ran exactly once per budget.
+        assert evaluated_policies == self.policies_in_evaluation_order
+        assert [call_args.args[0] for call_args in self.subsidy_client.can_redeem.call_args_list] == [
+            policy.subsidy_uuid for policy in self.policies_in_evaluation_order
+        ]
+        assert remote_calls == grouped_remote_calls
 
 
 @ddt.ddt
