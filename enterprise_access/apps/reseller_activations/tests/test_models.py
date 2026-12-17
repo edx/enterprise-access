@@ -49,24 +49,10 @@ class ResellerInboundEventTests(TestCase):
         # Kept as sent, trailing space included.
         self.assertEqual(event.payload['data']['serviceValidUntil'], '2026-01-31T20:21:19Z ')
 
-    def test_an_event_id_is_stored_once(self):
+    def test_each_delivery_of_an_event_id_gets_its_own_row(self):
         event = ResellerInboundEventFactory()
-        with self.assertRaises(IntegrityError):
-            ResellerInboundEventFactory(event_id=event.event_id)
-
-    def test_get_or_create_by_event_id_is_idempotent(self):
-        payload = uhc_bill_payload()
-        defaults = {
-            'event_type': payload['type'],
-            'vendor_id': payload['vendorId'],
-            'event_time': '2024-12-20T19:53:09Z',
-            'payload': payload,
-        }
-        _, created = ResellerInboundEvent.objects.get_or_create(event_id=payload['id'], defaults=defaults)
-        _, created_again = ResellerInboundEvent.objects.get_or_create(event_id=payload['id'], defaults=defaults)
-        self.assertTrue(created)
-        self.assertFalse(created_again)
-        self.assertEqual(ResellerInboundEvent.objects.count(), 1)
+        ResellerInboundEventFactory(event_id=event.event_id)
+        self.assertEqual(ResellerInboundEvent.objects.filter(event_id=event.event_id).count(), 2)
 
     def test_str_leaves_out_the_efid(self):
         event = ResellerInboundEventFactory(event_id='test-id')

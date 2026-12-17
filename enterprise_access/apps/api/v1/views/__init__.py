@@ -35,6 +35,7 @@ from .personalized_search_history import (
 )
 from .prompt import LearnerPathwaysViewSet
 from .provisioning import ProvisioningCreateView, SubscriptionPlanOLIUpdateView
+from .reseller_activations import UhcEventsView, UhcTokenView
 from .subsidy_access_policy import (
     SubsidyAccessPolicyAllocateViewset,
     SubsidyAccessPolicyGroupViewset,

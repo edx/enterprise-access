@@ -198,6 +198,8 @@ REST_FRAMEWORK = {
         'personalized_search_turn': '20/min',
         # Low on purpose: each export holds one of the 2 sync gunicorn workers for the whole download.
         'learner_credit_transactions_export': '12/hour',
+        # Per client IP. UHC asks for a token about once an hour; this only slows down guessing a client secret.
+        'reseller_uhc_token': '30/minute',
     },
 }
 
@@ -808,6 +810,14 @@ STRIPE_WEBHOOK_ENDPOINT_SECRET = None
 
 # Duration of trial period.
 SSP_TRIAL_PERIOD_DAYS = 14
+
+# UHC Store events (docs/references/reseller_activations.md). Both are empty by default, so the token endpoint
+# refuses every client and the events endpoint every user.
+# LMS OAuth2 client IDs that may get a token from POST /api/v1/reseller/uhc/token/.
+UHC_EVENTS_OAUTH2_CLIENT_IDS = []
+# Usernames of the LMS service users (the owners of those OAuth2 clients) that may POST /api/v1/reseller/uhc/events/.
+# List only service users that already exist in the LMS, so nobody else can register the username.
+UHC_EVENTS_SERVICE_USERNAMES = []
 
 # Enable the customer billing API endpoints under /api/v1/customer-billing/*
 ENABLE_CUSTOMER_BILLING_API = True

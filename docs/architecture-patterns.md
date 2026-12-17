@@ -356,6 +356,18 @@ what is true without that state (see `send_renewal_failed_payment_email_task`).
   drives the whole wait and fallback; wrap `retry` with `mock.patch.object(task, 'retry', wraps=task.retry)` to
   assert the countdown.
 
+### 35. Partner systems calling us: a token endpoint that returns an LMS JWT, and Bearer JWT auth on one view
+
+A partner's standard OAuth2 client (UHC's store, for example) asks a token endpoint for a client-credentials token and
+sends it as `Authorization: Bearer <token>`. `JwtAuthentication` reads only `JWT <token>` and verifies only JWTs, and
+the LMS issues an opaque token unless the request adds the non-standard `token_type=jwt`. Rather than issue tokens
+ourselves, host a token endpoint that forwards the request to the LMS's `/oauth2/access_token` with `token_type=jwt`
+and returns the JWT as `token_type: Bearer` (`UhcTokenView`), and authenticate the partner's view with
+`ServiceJwtAuthentication`, which accepts either prefix and never reads the JWT cookie. The client stays an LMS OAuth2
+application, so no secret is stored here. Allow-list both the client IDs (token endpoint, checked before calling the
+LMS) and the service usernames (the partner's view, a permission class), empty by default. See
+`docs/references/reseller_activations.md`.
+
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator
 - Use separate serializers for request/response

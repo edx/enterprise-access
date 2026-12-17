@@ -92,6 +92,8 @@ urlpatterns = [
         views.ProvisioningCreateView.as_view(),
         name='provisioning-create',
     ),
+    path('reseller/uhc/token/', views.UhcTokenView.as_view(), name='reseller-uhc-token'),
+    path('reseller/uhc/events/', views.UhcEventsView.as_view(), name='reseller-uhc-events'),
     path(
         'provisioning/subscription-plan-oli-update',
         views.SubscriptionPlanOLIUpdateView.as_view(),

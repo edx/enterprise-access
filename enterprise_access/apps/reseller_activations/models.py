@@ -24,9 +24,11 @@ from enterprise_access.apps.reseller_activations.constants import (
 
 class ResellerInboundEvent(TimeStampedModel):
     """
-    One event UHC sent us, stored exactly as received. ``event_id`` is unique, so a resent event is stored once.
+    One delivery of an event UHC sent us, stored exactly as received. UHC may send an event more than once, and each
+    delivery gets its own row, so ``event_id`` is not unique. Only the first delivery of an ``event_id`` is applied
+    to order items.
 
-    Rows are never changed, so this table is the audit trail. ``created`` is when we received the event.
+    Rows are never changed, so this table is the audit trail. ``created`` is when we received the delivery.
 
     .. pii: payload holds the member's External Facing ID (EFID) in its ``subject`` field.
     .. pii_types: external_service
@@ -35,8 +37,7 @@ class ResellerInboundEvent(TimeStampedModel):
     uuid = models.UUIDField(primary_key=True, default=uuid4, editable=False)
     event_id = models.CharField(
         max_length=EVENT_ID_MAX_LENGTH,
-        unique=True,
-        help_text="UHC's ID for the event (id).",
+        help_text="UHC's ID for the event (id). Repeated when UHC resends the event.",
     )
     event_type = models.CharField(
         max_length=EVENT_TYPE_MAX_LENGTH,
@@ -48,6 +49,11 @@ class ResellerInboundEvent(TimeStampedModel):
     )
     event_time = models.DateTimeField(help_text='When UHC says the event happened (time).')
     payload = models.JSONField(help_text='The whole request body, as received.')
+
+    class Meta(TimeStampedModel.Meta):
+        indexes = [
+            models.Index(fields=['event_id'], name='reseller_event_id_idx'),
+        ]
 
     def __str__(self):
         return f'{self.event_type}:{self.event_id}'
