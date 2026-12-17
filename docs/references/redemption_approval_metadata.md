@@ -31,5 +31,8 @@ enterprise-subsidy returns them as `approved_by` and `approved_on` on its admin 
 - **Split-funded redemptions don't carry it yet.** enterprise-subsidy's split redemption endpoint copies the
   request's `metadata` onto every leg. When enterprise-access starts calling it (ENT-12440), pass the output of
   `_metadata_with_approval()` so each leg shows the approval.
-- **Rollout order doesn't matter.** enterprise-subsidy stores metadata keys it doesn't read, and returns `null` for
-  the fields until a transaction carries them.
+- **Learners must not see it, and they read transaction `metadata`.** The redeem response and can-redeem's
+  `redemptions` pass enterprise-subsidy's transactions to the learner as they are. enterprise-subsidy removes these two
+  keys from `metadata` in every response, and only returns them as fields on its admin list when asked.
+- **Deploy enterprise-subsidy first.** Until its `metadata` fix is live, learners would see the approver's email in
+  the redeem and can-redeem responses.
