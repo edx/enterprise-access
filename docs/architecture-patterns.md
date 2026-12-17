@@ -356,6 +356,13 @@ what is true without that state (see `send_renewal_failed_payment_email_task`).
   drives the whole wait and fallback; wrap `retry` with `mock.patch.object(task, 'retry', wraps=task.retry)` to
   assert the countdown.
 
+### 35. Trusted keys in caller-supplied metadata: set them on the server and drop the caller's
+
+The policy redeem endpoint forwards the request's free-form `metadata` to enterprise-subsidy, which stores it on the
+transaction. A learner can call that endpoint, so any key that downstream readers treat as a fact (like
+`approved_by`) must come from our own records, and a same-named key in the request must be removed, not just
+overwritten when we have a value. See `AssignedLearnerCreditAccessPolicy._metadata_with_approval()`.
+
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator
 - Use separate serializers for request/response
