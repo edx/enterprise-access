@@ -2,7 +2,9 @@
 
 When a learner redeems an assignment that came from an approved Browse and Request learner credit request,
 `AssignedLearnerCreditAccessPolicy.redeem()` adds two keys to the `metadata` it sends enterprise-subsidy, which stores
-them on the transaction:
+them on the transaction. Browse and Request budgets are spend cap policies: their `redeem()` goes through
+`assignment_request_redeem()`, which hands off to the assigned policy while the request is still `approved` and marks
+it `accepted` afterwards.
 
 | Key | Value |
 | --- | --- |
@@ -14,9 +16,10 @@ enterprise-subsidy returns them as `approved_by` and `approved_on` on its admin 
 
 ## Gotchas
 
-- **The keys are set on the server only.** The redeem endpoint passes the caller's `metadata` straight through, and
-  learners can call it. `_metadata_with_approval()` drops any `approved_by` or `approved_on` the request sent, even when
-  there is no approval to record, so a learner can't fake an approver.
+- **The keys are set on the server only.** Learners call the redeem endpoint, which forwards the request's
+  `metadata`. `SubsidyAccessPolicyRedeemRequestSerializer.validate_metadata()` drops `approved_by` and `approved_on`
+  for every policy type (`APPROVAL_METADATA_KEYS`), and `_metadata_with_approval()` drops them again before adding the
+  real ones, which covers the admin redemption tools too.
 - **Only requests in `approved` or `accepted` state count, and only with a reviewer.** A cancelled request's assignment
   can be re-allocated, but its `reviewer` is whoever cancelled it. A deleted reviewer (`SET_NULL`) leaves nothing to
   record. In both cases the transaction simply has no approval details.
@@ -25,5 +28,8 @@ enterprise-subsidy returns them as `approved_by` and `approved_on` on its admin 
 - **One extra query per assigned-policy redemption** (the request and its reviewer, joined).
 - **The approver's email is stored in the ledger.** It stays on the transaction after the admin's account is retired.
   enterprise-subsidy only returns it to callers that opt in.
+- **Split-funded redemptions don't carry it yet.** enterprise-subsidy's split redemption endpoint copies the
+  request's `metadata` onto every leg. When enterprise-access starts calling it (ENT-12440), pass the output of
+  `_metadata_with_approval()` so each leg shows the approval.
 - **Rollout order doesn't matter.** enterprise-subsidy stores metadata keys it doesn't read, and returns `null` for
   the fields until a transaction carries them.

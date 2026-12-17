@@ -16,6 +16,7 @@ from rest_framework import serializers
 from enterprise_access.apps.api.serializers.subsidy_requests import LearnerCreditRequestSerializer
 from enterprise_access.apps.content_assignments.content_metadata_api import get_content_metadata_for_assignments
 from enterprise_access.apps.subsidy_access_policy.constants import (
+    APPROVAL_METADATA_KEYS,
     CENTS_PER_DOLLAR,
     SORT_BY_ENROLLMENT_COUNT,
     PolicyTypes
@@ -353,6 +354,15 @@ class SubsidyAccessPolicyRedeemRequestSerializer(serializers.Serializer):
     lms_user_id = serializers.IntegerField(required=True)
     content_key = ContentKeyField(required=True)
     metadata = serializers.JSONField(required=False, allow_null=True)
+
+    def validate_metadata(self, value):
+        """
+        Drop ``approved_by`` and ``approved_on``: learners call this endpoint, and enterprise-subsidy shows those keys
+        to admins as who approved the spend. Only the assigned policy sets them, from the approval record.
+        """
+        if isinstance(value, dict):
+            return {key: item for key, item in value.items() if key not in APPROVAL_METADATA_KEYS}
+        return value
 
 
 # pylint: disable=abstract-method

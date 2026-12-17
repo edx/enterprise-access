@@ -172,6 +172,8 @@ FALLBACK_EXTERNAL_REFERENCE_ID_KEY = 'fallback_external_fulfillment_reference_id
 # enterprise-subsidy's admin transaction list returns them as ``approved_by`` and ``approved_on``.
 APPROVED_BY_METADATA_KEY = 'approved_by'
 APPROVED_ON_METADATA_KEY = 'approved_on'
+# Only the server may set these: they are dropped from any metadata a redeem request sends.
+APPROVAL_METADATA_KEYS = frozenset({APPROVED_BY_METADATA_KEY, APPROVED_ON_METADATA_KEY})
 
 SORT_BY_ENROLLMENT_COUNT = 'enrollment_count'
 

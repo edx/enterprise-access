@@ -1617,6 +1617,46 @@ class AssignedLearnerCreditAccessPolicyTests(MockPolicyDependenciesMixin, TestCa
         sent_metadata = self.mock_subsidy_client.create_subsidy_transaction.call_args.kwargs['metadata']
         assert sent_metadata == expected_metadata
 
+    def test_browse_and_request_redemption_records_approval(self):
+        """
+        The path real Browse and Request redemptions take: a spend cap policy with requests on hands the redemption to
+        the assigned policy while the request is still approved, so the approval is recorded, and the request is
+        accepted afterwards. Nothing between redeem() and the subsidy client is mocked.
+        """
+        self._set_up_redeem_environment()
+        self.mock_subsidy_client.create_subsidy_transaction.return_value = {'uuid': str(uuid4())}
+        assignment_configuration = AssignmentConfiguration.objects.create()
+        bnr_policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+            spend_limit=10000,
+            assignment_configuration=assignment_configuration,
+            learner_credit_request_config=LearnerCreditRequestConfigurationFactory(active=True),
+        )
+        assignment = LearnerContentAssignmentFactory.create(
+            assignment_configuration=assignment_configuration,
+            content_key=self.course_key,
+            lms_user_id=self.lms_user_id,
+            state=LearnerContentAssignmentStateChoices.ALLOCATED,
+        )
+        credit_request = LearnerCreditRequestFactory(
+            assignment=assignment,
+            state=SubsidyRequestStates.APPROVED,
+            reviewer=UserFactory(email='approver@example.com'),
+            reviewed_at=localized_utcnow() - timedelta(days=3),
+        )
+        credit_request.refresh_from_db()
+
+        bnr_policy.redeem(self.lms_user_id, self.course_run_key, [], metadata={'geag_first_name': 'John'})
+
+        create_kwargs = self.mock_subsidy_client.create_subsidy_transaction.call_args.kwargs
+        assert create_kwargs['subsidy_access_policy_uuid'] == str(bnr_policy.uuid)
+        assert create_kwargs['metadata'] == {
+            'geag_first_name': 'John',
+            APPROVED_BY_METADATA_KEY: 'approver@example.com',
+            APPROVED_ON_METADATA_KEY: credit_request.reviewed_at.isoformat(),
+        }
+        credit_request.refresh_from_db()
+        assert credit_request.state == SubsidyRequestStates.ACCEPTED
+
     @ddt.data(
         # Happy path, assignment exists and state='allocated', and afterwards gets updated to 'accepted'.
         {

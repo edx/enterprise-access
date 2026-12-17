@@ -50,6 +50,7 @@ from enterprise_access.utils import format_traceback, is_none, is_not_none, loca
 
 from ..content_assignments.models import AssignmentConfiguration
 from .constants import (
+    APPROVAL_METADATA_KEYS,
     APPROVED_BY_METADATA_KEY,
     APPROVED_ON_METADATA_KEY,
     ASSIGNED_CREDIT_POLICY_TYPE_PRIORITY,
@@ -1835,13 +1836,13 @@ class AssignedLearnerCreditAccessPolicy(AssignedCreditPolicyMixin, SubsidyAccess
         Returns the redemption ``metadata`` with ``approved_by`` (the reviewer's email) and ``approved_on`` added, if
         ``assignment`` came from an approved learner credit request.
 
-        Those keys only ever come from the approval record. A learner can send any metadata when redeeming, so any
-        ``approved_by`` or ``approved_on`` in ``metadata`` is dropped. Returns ``metadata`` itself when nothing changes.
+        Those keys only ever come from the approval record, so any ``approved_by`` or ``approved_on`` already in
+        ``metadata`` is dropped (the redeem API drops a learner's too, for every policy type). Returns ``metadata``
+        itself when nothing changes.
         """
         if metadata is not None and not isinstance(metadata, dict):
             return metadata  # Not ours to fix: enterprise-subsidy rejects it.
-        approval_keys = {APPROVED_BY_METADATA_KEY, APPROVED_ON_METADATA_KEY}
-        cleaned = {key: value for key, value in (metadata or {}).items() if key not in approval_keys}
+        cleaned = {key: value for key, value in (metadata or {}).items() if key not in APPROVAL_METADATA_KEYS}
         credit_request = LearnerCreditRequest.objects.select_related('reviewer').filter(
             assignment=assignment,
             state__in=[SubsidyRequestStates.APPROVED, SubsidyRequestStates.ACCEPTED],
