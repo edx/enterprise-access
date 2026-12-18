@@ -168,6 +168,13 @@ FORCE_ENROLLMENT_KEYWORD = 'allow_late_enrollment'
 # Transaction metadata key used by the forced redemption tool to provide a fallback external fulfillment reference ID.
 FALLBACK_EXTERNAL_REFERENCE_ID_KEY = 'fallback_external_fulfillment_reference_id'
 
+# Transaction metadata keys that record who approved the learner credit request a redemption came from, and when.
+# enterprise-subsidy's admin transaction list returns them as ``approved_by`` and ``approved_on``.
+APPROVED_BY_METADATA_KEY = 'approved_by'
+APPROVED_ON_METADATA_KEY = 'approved_on'
+# Only the server may set these: they are dropped from any metadata a redeem request sends.
+APPROVAL_METADATA_KEYS = frozenset({APPROVED_BY_METADATA_KEY, APPROVED_ON_METADATA_KEY})
+
 SORT_BY_ENROLLMENT_COUNT = 'enrollment_count'
 
 GROUP_MEMBERS_WITH_AGGREGATES_DEFAULT_PAGE_SIZE = 10

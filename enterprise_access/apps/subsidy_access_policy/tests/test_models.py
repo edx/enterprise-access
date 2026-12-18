@@ -25,10 +25,14 @@ from enterprise_access.apps.content_assignments.tests.factories import (
     AssignmentConfigurationFactory,
     LearnerContentAssignmentFactory
 )
+from enterprise_access.apps.core.tests.factories import UserFactory
 from enterprise_access.apps.subsidy_access_policy.constants import (
+    APPROVED_BY_METADATA_KEY,
+    APPROVED_ON_METADATA_KEY,
     ERROR_MSG_ACTIVE_UNKNOWN_SPEND,
     ERROR_MSG_ACTIVE_WITH_SPEND,
     FALLBACK_EXTERNAL_REFERENCE_ID_KEY,
+    FORCE_ENROLLMENT_KEYWORD,
     REASON_BEYOND_ENROLLMENT_DEADLINE,
     REASON_BNR_NOT_ENABLED,
     REASON_CONTENT_NOT_IN_CATALOG,
@@ -65,7 +69,10 @@ from enterprise_access.apps.subsidy_access_policy.tests.factories import (
 )
 from enterprise_access.apps.subsidy_request.constants import SubsidyRequestStates
 from enterprise_access.apps.subsidy_request.models import LearnerCreditRequest
-from enterprise_access.apps.subsidy_request.tests.factories import LearnerCreditRequestConfigurationFactory
+from enterprise_access.apps.subsidy_request.tests.factories import (
+    LearnerCreditRequestConfigurationFactory,
+    LearnerCreditRequestFactory
+)
 from enterprise_access.cache_utils import request_cache
 from enterprise_access.utils import localized_utcnow
 from test_utils import TEST_ENTERPRISE_GROUP_UUID, TEST_USER_RECORD, TEST_USER_RECORD_NO_GROUPS
@@ -1488,6 +1495,180 @@ class AssignedLearnerCreditAccessPolicyTests(MockPolicyDependenciesMixin, TestCa
 
         assert can_redeem_result == expected_policy_can_redeem
 
+    def _set_up_redeem_environment(self):
+        """
+        Use the real assignments API, and set up the entire environment to make the policy happy about all
+        non-assignment stuff.
+        """
+        self.assignments_api_patcher.stop()
+        self.mock_lms_api_client.get_enterprise_user.return_value = TEST_USER_RECORD
+        self.mock_catalog_contains_content_key.return_value = True
+        self.mock_get_content_metadata.return_value = {
+            'content_price': 200,
+        }
+        self.mock_assign_get_content_metadata.return_value = {
+            'content_price': 200,
+            'content_key': self.course_key,
+            'course_run_key': self.course_run_key,
+        }
+        self.mock_subsidy_client.can_redeem.return_value = {'can_redeem': True, 'active': True}
+        self.mock_transactions_cache_for_learner.return_value = {
+            'transactions': [],
+            'aggregates': {'total_quantity': -100},
+        }
+        self.mock_subsidy_client.list_subsidy_transactions.return_value = {
+            'results': [],
+            'aggregates': {'total_quantity': -200},
+        }
+
+    @ddt.data(
+        # An approved (or already accepted) request: its reviewer's email and the review time are recorded.
+        {'request_state': SubsidyRequestStates.APPROVED, 'caller_metadata': None, 'other_metadata': {}},
+        {'request_state': SubsidyRequestStates.ACCEPTED, 'caller_metadata': None, 'other_metadata': {}},
+        {
+            'request_state': SubsidyRequestStates.APPROVED,
+            'caller_metadata': {'foo': 'bar'},
+            'other_metadata': {'foo': 'bar'},
+        },
+        # A learner can send any metadata when redeeming: the approval record wins.
+        {
+            'request_state': SubsidyRequestStates.APPROVED,
+            'caller_metadata': {APPROVED_BY_METADATA_KEY: 'forged@example.com', APPROVED_ON_METADATA_KEY: 'x'},
+            'other_metadata': {},
+        },
+        # No approved request behind the assignment: nothing is recorded, and forged keys are dropped.
+        {'request_state': None, 'caller_metadata': None, 'other_metadata': None, 'expect_approval': False},
+        {
+            'request_state': None,
+            'caller_metadata': {'foo': 'bar'},
+            'other_metadata': {'foo': 'bar'},
+            'expect_approval': False,
+        },
+        {
+            'request_state': None,
+            'caller_metadata': {APPROVED_BY_METADATA_KEY: 'forged@example.com', 'foo': 'bar'},
+            'other_metadata': {'foo': 'bar'},
+            'expect_approval': False,
+        },
+        # A cancelled request's assignment can be re-allocated, but its reviewer is whoever cancelled it.
+        {
+            'request_state': SubsidyRequestStates.CANCELLED,
+            'caller_metadata': None,
+            'other_metadata': None,
+            'expect_approval': False,
+        },
+        # The reviewer's account was deleted.
+        {
+            'request_state': SubsidyRequestStates.APPROVED,
+            'caller_metadata': None,
+            'other_metadata': None,
+            'expect_approval': False,
+            'reviewer_deleted': True,
+        },
+        # Metadata that isn't an object is left alone.
+        {
+            'request_state': SubsidyRequestStates.APPROVED,
+            'caller_metadata': ['x'],
+            'other_metadata': ['x'],
+            'expect_approval': False,
+        },
+    )
+    @ddt.unpack
+    def test_redeem_records_approval_from_credit_request(
+        self, request_state, caller_metadata, other_metadata, expect_approval=True, reviewer_deleted=False,
+    ):
+        """
+        redeem() sends enterprise-subsidy the approving reviewer's email and the review time as transaction metadata,
+        only for an assignment that came from an approved learner credit request. ``other_metadata`` is what is
+        expected to be sent besides those two keys.
+        """
+        self._set_up_redeem_environment()
+        self.mock_subsidy_client.create_subsidy_transaction.return_value = {'uuid': str(uuid4())}
+        assignment = LearnerContentAssignmentFactory.create(
+            assignment_configuration=self.assignment_configuration,
+            content_key=self.course_key,
+            lms_user_id=self.lms_user_id,
+            state=LearnerContentAssignmentStateChoices.ALLOCATED,
+        )
+        expected_metadata = other_metadata
+        if request_state:
+            credit_request = LearnerCreditRequestFactory(
+                assignment=assignment,
+                state=request_state,
+                reviewer=UserFactory(email='approver@example.com'),
+                reviewed_at=localized_utcnow() - timedelta(days=3),
+            )
+            if reviewer_deleted:
+                LearnerCreditRequest.objects.filter(pk=credit_request.pk).update(reviewer=None)
+            credit_request.refresh_from_db()  # as redeem() will read it
+            if expect_approval:
+                expected_metadata = {
+                    **other_metadata,
+                    APPROVED_BY_METADATA_KEY: 'approver@example.com',
+                    APPROVED_ON_METADATA_KEY: credit_request.reviewed_at.isoformat(),
+                }
+
+        self.active_policy.redeem(
+            lms_user_id=self.lms_user_id,
+            content_key=self.course_run_key,
+            all_transactions=[],
+            metadata=caller_metadata,
+        )
+
+        sent_metadata = self.mock_subsidy_client.create_subsidy_transaction.call_args.kwargs['metadata']
+        assert sent_metadata == expected_metadata
+
+    @ddt.data(
+        # A learner enrolling (an Exec Ed course here, so the GEAG fields must get through too).
+        ({'geag_first_name': 'John'}, {}),
+        # Staff forced redemption and the assignment admin's redeem action call redeem() like this.
+        ({FORCE_ENROLLMENT_KEYWORD: True}, {
+            'actor_lms_user_id': 98765,
+            'actor_type': AssignmentActorTypes.ADMIN,
+            'source': AssignmentSources.DJANGO_ADMIN,
+        }),
+    )
+    @ddt.unpack
+    def test_browse_and_request_redemption_records_approval(self, caller_metadata, redeem_kwargs):
+        """
+        The path real Browse and Request redemptions take: a spend cap policy with requests on hands the redemption to
+        the assigned policy while the request is still approved, so the approval is recorded, and the request is
+        accepted afterwards. Nothing between redeem() and the subsidy client is mocked.
+        """
+        self._set_up_redeem_environment()
+        self.mock_subsidy_client.create_subsidy_transaction.return_value = {'uuid': str(uuid4())}
+        assignment_configuration = AssignmentConfiguration.objects.create()
+        bnr_policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+            spend_limit=10000,
+            assignment_configuration=assignment_configuration,
+            learner_credit_request_config=LearnerCreditRequestConfigurationFactory(active=True),
+        )
+        assignment = LearnerContentAssignmentFactory.create(
+            assignment_configuration=assignment_configuration,
+            content_key=self.course_key,
+            lms_user_id=self.lms_user_id,
+            state=LearnerContentAssignmentStateChoices.ALLOCATED,
+        )
+        credit_request = LearnerCreditRequestFactory(
+            assignment=assignment,
+            state=SubsidyRequestStates.APPROVED,
+            reviewer=UserFactory(email='approver@example.com'),
+            reviewed_at=localized_utcnow() - timedelta(days=3),
+        )
+        credit_request.refresh_from_db()
+
+        bnr_policy.redeem(self.lms_user_id, self.course_run_key, [], metadata=caller_metadata, **redeem_kwargs)
+
+        create_kwargs = self.mock_subsidy_client.create_subsidy_transaction.call_args.kwargs
+        assert create_kwargs['subsidy_access_policy_uuid'] == str(bnr_policy.uuid)
+        assert create_kwargs['metadata'] == {
+            **caller_metadata,
+            APPROVED_BY_METADATA_KEY: 'approver@example.com',
+            APPROVED_ON_METADATA_KEY: credit_request.reviewed_at.isoformat(),
+        }
+        credit_request.refresh_from_db()
+        assert credit_request.state == SubsidyRequestStates.ACCEPTED
+
     @ddt.data(
         # Happy path, assignment exists and state='allocated', and afterwards gets updated to 'accepted'.
         {
@@ -1541,7 +1722,7 @@ class AssignedLearnerCreditAccessPolicyTests(MockPolicyDependenciesMixin, TestCa
         },
     )
     @ddt.unpack
-    def test_redeem(  # pylint: disable=too-many-statements
+    def test_redeem(
         self,
         assignment_starting_state,
         assignment_ending_state,
@@ -1552,28 +1733,7 @@ class AssignedLearnerCreditAccessPolicyTests(MockPolicyDependenciesMixin, TestCa
         """
         Test redeem() for assigned learner credit policies.
         """
-        self.assignments_api_patcher.stop()
-
-        # Set up the entire environment to make the policy happy about all non-assignment stuff.
-        self.mock_lms_api_client.get_enterprise_user.return_value = TEST_USER_RECORD
-        self.mock_catalog_contains_content_key.return_value = True
-        self.mock_get_content_metadata.return_value = {
-            'content_price': 200,
-        }
-        self.mock_assign_get_content_metadata.return_value = {
-            'content_price': 200,
-            'content_key': self.course_key,
-            'course_run_key': self.course_run_key,
-        }
-        self.mock_subsidy_client.can_redeem.return_value = {'can_redeem': True, 'active': True}
-        self.mock_transactions_cache_for_learner.return_value = {
-            'transactions': [],
-            'aggregates': {'total_quantity': -100},
-        }
-        self.mock_subsidy_client.list_subsidy_transactions.return_value = {
-            'results': [],
-            'aggregates': {'total_quantity': -200},
-        }
+        self._set_up_redeem_environment()
 
         # Optionally simulate a failed subsidy API request to create a transaction:
         test_transaction_uuid = uuid4()

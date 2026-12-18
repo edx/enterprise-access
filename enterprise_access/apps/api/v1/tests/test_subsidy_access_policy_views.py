@@ -1651,6 +1651,31 @@ class TestSubsidyAccessPolicyRedeemViewset(APITestWithMocks):
 
     @mock.patch('enterprise_access.apps.subsidy_access_policy.models.get_and_cache_transactions_for_learner')
     @ddt.data(
+        ({'geag_first_name': 'John', 'approved_by': 'forged@example.com', 'approved_on': '2026-01-01T00:00:00Z'},
+         {'geag_first_name': 'John'}),
+        ({'approved_by': 'forged@example.com'}, {}),
+    )
+    @ddt.unpack
+    def test_redeem_policy_drops_learner_sent_approval_metadata(
+        self, sent_metadata, expected_metadata, mock_transactions_cache_for_learner,  # pylint: disable=unused-argument
+    ):
+        """
+        A learner can't fake who approved a spend: the redeem endpoint drops approved_by and approved_on from the
+        request's metadata for any policy type (here a spend cap policy, which never adds its own).
+        """
+        self.mock_get_content_metadata.return_value = {'content_price': 123}
+        self.redeemable_policy.subsidy_client.create_subsidy_transaction.side_effect = None
+        self.redeemable_policy.subsidy_client.create_subsidy_transaction.return_value = {'uuid': str(uuid4())}
+        payload = {'lms_user_id': 1234, 'content_key': 'course-v1:edX+Privacy101+3T2020', 'metadata': sent_metadata}
+
+        response = self.client.post(self.subsidy_access_policy_redeem_endpoint, payload)
+
+        assert response.status_code == status.HTTP_200_OK
+        create_kwargs = self.redeemable_policy.subsidy_client.create_subsidy_transaction.call_args.kwargs
+        assert create_kwargs['metadata'] == expected_metadata
+
+    @mock.patch('enterprise_access.apps.subsidy_access_policy.models.get_and_cache_transactions_for_learner')
+    @ddt.data(
         {
             "existing_transaction_state": None,
             "existing_transaction_reversed": None,

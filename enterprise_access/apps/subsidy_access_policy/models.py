@@ -36,6 +36,7 @@ from enterprise_access.apps.subsidy_request.constants import (
     SubsidyRequestStates
 )
 from enterprise_access.apps.subsidy_request.models import (
+    LearnerCreditRequest,
     LearnerCreditRequestActions,
     SubsidyRequestCustomerConfiguration
 )
@@ -49,6 +50,9 @@ from enterprise_access.utils import format_traceback, is_none, is_not_none, loca
 
 from ..content_assignments.models import AssignmentConfiguration
 from .constants import (
+    APPROVAL_METADATA_KEYS,
+    APPROVED_BY_METADATA_KEY,
+    APPROVED_ON_METADATA_KEY,
     ASSIGNED_CREDIT_POLICY_TYPE_PRIORITY,
     CREDIT_POLICY_TYPE_PRIORITY,
     FORCE_ENROLLMENT_KEYWORD,
@@ -1826,6 +1830,28 @@ class AssignedLearnerCreditAccessPolicy(AssignedCreditPolicyMixin, SubsidyAccess
         ]
         return len(unacknowledged_assignments_uuids) > 0
 
+    @staticmethod
+    def _metadata_with_approval(assignment, metadata):
+        """
+        Returns the redemption ``metadata`` with ``approved_by`` (the reviewer's email) and ``approved_on`` added, if
+        ``assignment`` came from an approved learner credit request.
+
+        Those keys only ever come from the approval record, so any ``approved_by`` or ``approved_on`` already in
+        ``metadata`` is dropped (the redeem API drops a learner's too, for every policy type). Returns ``metadata``
+        itself when nothing changes.
+        """
+        if metadata is not None and not isinstance(metadata, dict):
+            return metadata  # Not ours to fix: enterprise-subsidy rejects it.
+        cleaned = {key: value for key, value in (metadata or {}).items() if key not in APPROVAL_METADATA_KEYS}
+        credit_request = LearnerCreditRequest.objects.select_related('reviewer').filter(
+            assignment=assignment,
+            state__in=[SubsidyRequestStates.APPROVED, SubsidyRequestStates.ACCEPTED],
+        ).first()
+        if credit_request and credit_request.reviewer and credit_request.reviewed_at:
+            cleaned[APPROVED_BY_METADATA_KEY] = credit_request.reviewer.email
+            cleaned[APPROVED_ON_METADATA_KEY] = credit_request.reviewed_at.isoformat()
+        return metadata if cleaned == (metadata or {}) else cleaned
+
     def redeem(
         self, lms_user_id, content_key, all_transactions, metadata=None,
         actor_lms_user_id=None, actor_type=None, source=None, **kwargs,
@@ -1869,7 +1895,7 @@ class AssignedLearnerCreditAccessPolicy(AssignedCreditPolicyMixin, SubsidyAccess
                 lms_user_id,
                 content_key,
                 all_transactions,
-                metadata=metadata,
+                metadata=self._metadata_with_approval(found_assignment, metadata),
                 requested_price_cents=requested_price_cents,
             )
         except SubsidyAPIHTTPError as exc:
