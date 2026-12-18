@@ -32,6 +32,7 @@ from enterprise_access.apps.subsidy_access_policy.constants import (
     ERROR_MSG_ACTIVE_UNKNOWN_SPEND,
     ERROR_MSG_ACTIVE_WITH_SPEND,
     FALLBACK_EXTERNAL_REFERENCE_ID_KEY,
+    FORCE_ENROLLMENT_KEYWORD,
     REASON_BEYOND_ENROLLMENT_DEADLINE,
     REASON_BNR_NOT_ENABLED,
     REASON_CONTENT_NOT_IN_CATALOG,
@@ -1617,7 +1618,18 @@ class AssignedLearnerCreditAccessPolicyTests(MockPolicyDependenciesMixin, TestCa
         sent_metadata = self.mock_subsidy_client.create_subsidy_transaction.call_args.kwargs['metadata']
         assert sent_metadata == expected_metadata
 
-    def test_browse_and_request_redemption_records_approval(self):
+    @ddt.data(
+        # A learner enrolling (an Exec Ed course here, so the GEAG fields must get through too).
+        ({'geag_first_name': 'John'}, {}),
+        # Staff forced redemption and the assignment admin's redeem action call redeem() like this.
+        ({FORCE_ENROLLMENT_KEYWORD: True}, {
+            'actor_lms_user_id': 98765,
+            'actor_type': AssignmentActorTypes.ADMIN,
+            'source': AssignmentSources.DJANGO_ADMIN,
+        }),
+    )
+    @ddt.unpack
+    def test_browse_and_request_redemption_records_approval(self, caller_metadata, redeem_kwargs):
         """
         The path real Browse and Request redemptions take: a spend cap policy with requests on hands the redemption to
         the assigned policy while the request is still approved, so the approval is recorded, and the request is
@@ -1645,12 +1657,12 @@ class AssignedLearnerCreditAccessPolicyTests(MockPolicyDependenciesMixin, TestCa
         )
         credit_request.refresh_from_db()
 
-        bnr_policy.redeem(self.lms_user_id, self.course_run_key, [], metadata={'geag_first_name': 'John'})
+        bnr_policy.redeem(self.lms_user_id, self.course_run_key, [], metadata=caller_metadata, **redeem_kwargs)
 
         create_kwargs = self.mock_subsidy_client.create_subsidy_transaction.call_args.kwargs
         assert create_kwargs['subsidy_access_policy_uuid'] == str(bnr_policy.uuid)
         assert create_kwargs['metadata'] == {
-            'geag_first_name': 'John',
+            **caller_metadata,
             APPROVED_BY_METADATA_KEY: 'approver@example.com',
             APPROVED_ON_METADATA_KEY: credit_request.reviewed_at.isoformat(),
         }

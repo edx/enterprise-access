@@ -14,7 +14,8 @@ from freezegun import freeze_time
 from enterprise_access.apps.api.serializers.subsidy_access_policy import (
     SubsidyAccessPolicyAggregatesSerializer,
     SubsidyAccessPolicyCreditsAvailableResponseSerializer,
-    SubsidyAccessPolicyRedeemableResponseSerializer
+    SubsidyAccessPolicyRedeemableResponseSerializer,
+    SubsidyAccessPolicyRedeemRequestSerializer
 )
 from enterprise_access.apps.api.serializers.subsidy_requests import (
     LearnerCreditRequestBulkCancelSerializer,
@@ -328,6 +329,64 @@ class TestSubsidyAccessPolicyRedeemableResponseSerializer(TestCase):
         assert (
             serializer.data["is_late_redemption_allowed"] == expected_is_late_redemption_allowed
         )
+
+
+@ddt.ddt
+class TestSubsidyAccessPolicyRedeemRequestSerializer(TestCase):
+    """
+    Tests for the SubsidyAccessPolicyRedeemRequestSerializer.
+    """
+    def _validated_data(self, **extra):
+        """
+        Validates a redeem request with the given extra fields, and returns the serializer's validated data.
+        """
+        serializer = SubsidyAccessPolicyRedeemRequestSerializer(
+            data={'lms_user_id': 1234, 'content_key': 'course-v1:edX+Privacy101+3T2020', **extra},
+        )
+        assert serializer.is_valid(), serializer.errors
+        return serializer.validated_data
+
+    @ddt.data(
+        # Only the approval keys go, and nothing else.
+        ({'approved_by': 'forged@example.com', 'approved_on': '2026-01-01T00:00:00Z'}, {}),
+        ({'approved_by': 'forged@example.com', 'geag_first_name': 'John'}, {'geag_first_name': 'John'}),
+        ({'approved_on': 'x', 'foo': {'approved_by': 'nested keys are not ours'}},
+         {'foo': {'approved_by': 'nested keys are not ours'}}),
+        # Metadata without those keys is untouched.
+        ({'geag_first_name': 'John'}, {'geag_first_name': 'John'}),
+        ({}, {}),
+    )
+    @ddt.unpack
+    def test_metadata_drops_approval_keys(self, sent_metadata, expected_metadata):
+        """
+        A learner can call the redeem endpoint, so ``approved_by`` and ``approved_on`` never get through in metadata.
+        """
+        assert self._validated_data(metadata=sent_metadata)['metadata'] == expected_metadata
+
+    def test_metadata_drops_approval_keys_without_changing_the_input(self):
+        """
+        The keys are dropped from a copy: the caller's dict is not modified.
+        """
+        sent_metadata = {'approved_by': 'forged@example.com', 'foo': 'bar'}
+
+        validated_metadata = self._validated_data(metadata=sent_metadata)['metadata']
+
+        assert validated_metadata == {'foo': 'bar'}
+        assert sent_metadata == {'approved_by': 'forged@example.com', 'foo': 'bar'}
+
+    @ddt.data(None, ['approved_by'], 'approved_by', 7, True)
+    def test_metadata_that_is_not_an_object_is_left_alone(self, sent_metadata):
+        """
+        The field accepts any JSON value, and only an object can hold the keys. Anything else is passed through
+        as it was sent, for the subsidy service to reject.
+        """
+        assert self._validated_data(metadata=sent_metadata)['metadata'] == sent_metadata
+
+    def test_metadata_is_optional(self):
+        """
+        A request without metadata is valid, and has none.
+        """
+        assert 'metadata' not in self._validated_data()
 
 
 class TestSubsidyAccessPolicyCreditsAvailableResponseSerializer(TestCase):
