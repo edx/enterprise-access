@@ -26,11 +26,16 @@ enterprise-subsidy returns them as `approved_by` and `approved_on` on its admin 
 - **Not backfilled.** Transactions redeemed before this shipped have `null` for both fields.
 - **Metadata that isn't a JSON object is passed through untouched.** enterprise-subsidy rejects it.
 - **One extra query per assigned-policy redemption** (the request and its reviewer, joined).
-- **The approver's email is stored in the ledger.** It stays on the transaction after the admin's account is retired.
-  enterprise-subsidy only returns it to callers that opt in.
-- **Split-funded redemptions don't carry it yet.** enterprise-subsidy's split redemption endpoint copies the
-  request's `metadata` onto every leg. When enterprise-access starts calling it (ENT-12440), pass the output of
-  `_metadata_with_approval()` so each leg shows the approval.
+- **The approver's email is stored in the ledger, and nothing retires it yet.** It stays on the transaction, and on
+  the warehouse copy, after the admin's account is retired. enterprise-subsidy has no retirement path today. The
+  planned ledger scrub (ENT-12467, fix F5) must add `metadata.approved_by`. That email belongs to the reviewer, not to
+  the transaction's learner, so a scrub keyed on the learner's `lms_user_id` won't find it. enterprise-subsidy only
+  returns it to callers that opt in.
+- **Split-funded redemptions never carry it in V1.** A budget can be a split leg only if it is a spend cap policy with
+  Browse and Request off (multi-plan tech spec KD-10, planner ENT-12430), so a redemption of an approved request is
+  never split. The redeem serializer drops learner-sent keys before any split call. If a later version lets these
+  budgets split, pass `_metadata_with_approval()`'s output to `create_split_redemption()` (ENT-12440): enterprise-subsidy
+  copies `metadata` onto every leg, and its split response hides the two keys like every other transaction response.
 - **Learners must not see it, and they read transaction `metadata`.** The redeem response and can-redeem's
   `redemptions` pass enterprise-subsidy's transactions to the learner as they are. enterprise-subsidy removes these two
   keys from `metadata` in every response, and only returns them as fields on its admin list when asked.
