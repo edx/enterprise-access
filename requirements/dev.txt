@@ -18,7 +18,7 @@ annotated-types==0.8.0
     # via
     #   -r requirements/validation.txt
     #   pydantic
-anthropic==2.20.0
+anthropic==2.23.0
     # via -r requirements/validation.txt
 anyio==4.16.0
     # via
@@ -26,7 +26,7 @@ anyio==4.16.0
     #   anthropic
     #   httpx2
     #   openai
-asgiref==3.13.0
+asgiref==3.14.0
     # via
     #   -r requirements/validation.txt
     #   django
@@ -232,7 +232,7 @@ django-simple-history==3.13.0
     # via -r requirements/validation.txt
 django-test-migrations==1.7.0
     # via -r requirements/validation.txt
-django-waffle==5.0.0
+django-waffle==6.0.0
     # via
     #   -r requirements/validation.txt
     #   edx-django-utils
@@ -259,7 +259,7 @@ docstring-parser==0.18.0
     # via
     #   -r requirements/validation.txt
     #   anthropic
-docutils==0.23.1
+docutils==0.23.2
     # via
     #   -r requirements/validation.txt
     #   readme-renderer
@@ -296,7 +296,7 @@ edx-django-utils==8.2.1
     #   edx-rest-api-client
     #   edx-toggles
     #   openedx-events
-edx-drf-extensions==10.11.0
+edx-drf-extensions==10.11.1
     # via
     #   -r requirements/validation.txt
     #   edx-rbac
@@ -325,7 +325,7 @@ edx-toggles==6.1.2
     #   edx-event-bus-kafka
 factory-boy==3.3.3
     # via -r requirements/validation.txt
-faker==40.69.0
+faker==40.83.0
     # via
     #   -r requirements/validation.txt
     #   factory-boy
@@ -334,7 +334,7 @@ fastavro==1.14.0
     #   -r requirements/validation.txt
     #   confluent-kafka
     #   openedx-events
-filelock==4.5.1
+filelock==4.7.0
     # via
     #   -r requirements/validation.txt
     #   python-discovery
@@ -404,7 +404,7 @@ jinja2==3.1.6
     #   -r requirements/validation.txt
     #   code-annotations
     #   diff-cover
-jiter==0.19.0
+jiter==0.21.0
     # via
     #   -r requirements/validation.txt
     #   anthropic
@@ -436,9 +436,9 @@ lxml[html-clean]==6.2.1
     # via
     #   edx-i18n-tools
     #   lxml-html-clean
-lxml-html-clean==0.4.7
+lxml-html-clean==0.4.8
     # via lxml
-markdown-it-py==4.3.0
+markdown-it-py==4.4.0
     # via
     #   -r requirements/validation.txt
     #   rich
@@ -480,15 +480,15 @@ oauthlib==4.0.1
     #   -r requirements/validation.txt
     #   requests-oauthlib
     #   social-auth-core
-openai==3.68.0
+openai==3.74.1
     # via -r requirements/validation.txt
 openedx-atlas==1.0.0
     # via -r requirements/validation.txt
-openedx-events==11.3.0
+openedx-events==11.4.0
     # via
     #   -r requirements/validation.txt
     #   edx-event-bus-kafka
-opentelemetry-api==1.46.1
+opentelemetry-api==1.46.2
     # via
     #   -r requirements/validation.txt
     #   anthropic
@@ -508,7 +508,7 @@ path==17.1.1
     # via edx-i18n-tools
 pip-tools==7.5.3
     # via -r requirements/pip-tools.txt
-platformdirs==4.14.10
+platformdirs==4.16.0
     # via
     #   -r requirements/validation.txt
     #   pylint
@@ -601,7 +601,7 @@ pynacl==1.6.2
     # via
     #   -r requirements/validation.txt
     #   edx-django-utils
-pyproject-api==1.13.0
+pyproject-api==1.14.2
     # via
     #   -r requirements/validation.txt
     #   tox
@@ -629,7 +629,7 @@ python-dateutil==2.9.0.post0
     #   analytics-python
     #   celery
     #   freezegun
-python-discovery==1.9.11
+python-discovery==1.9.15
     # via
     #   -r requirements/validation.txt
     #   tox
@@ -647,7 +647,7 @@ pytz==2026.6
     #   -r requirements/validation.txt
     #   drf-yasg
     #   snowflake-connector-python
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   -r requirements/validation.txt
     #   code-annotations
@@ -660,7 +660,7 @@ readme-renderer==46.0
     # via
     #   -r requirements/validation.txt
     #   twine
-redis==8.2.0
+redis==8.2.1
     # via -r requirements/validation.txt
 referencing==0.37.0
     # via
@@ -751,7 +751,7 @@ stevedore==5.10.0
     #   code-annotations
     #   edx-django-utils
     #   edx-opaque-keys
-stripe==17.1.0
+stripe==17.2.0
     # via -r requirements/validation.txt
 swagger-spec-validator==3.0.4
     # via
@@ -771,7 +771,7 @@ tomlkit==0.15.3
     #   edx-lint
     #   pylint
     #   snowflake-connector-python
-tox==4.68.3
+tox==4.71.0
     # via -r requirements/validation.txt
 truststore==0.10.5
     # via
@@ -813,7 +813,7 @@ uritemplate==4.2.0
     #   -r requirements/validation.txt
     #   drf-spectacular
     #   drf-yasg
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   -r requirements/validation.txt
     #   id
@@ -825,7 +825,7 @@ vine==5.1.0
     #   amqp
     #   celery
     #   kombu
-virtualenv==21.17.4
+virtualenv==21.19.0
     # via
     #   -r requirements/validation.txt
     #   tox
