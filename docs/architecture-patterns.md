@@ -243,7 +243,8 @@ days, so a handler needs no outbox of its own to survive a broker outage: let `.
 
 Every redelivery runs the handler again, so for a task that must run once per Stripe event:
 
-- skip queuing it when the event's `StripeEventData.handled_at` is set (`_queue_checkout_segment_event`);
+- skip queuing it when the event's `StripeEventData.handled_at` is set: check `_event_already_handled(event)`, as
+  `_queue_checkout_segment_event` and `_queue_email_once_per_event` do, rather than repeating the query;
 - queue it as the handler's **last** step, after any work that can raise (license-manager calls, a missing renewal
   raised on purpose to make Stripe retry). A handler that keeps failing is never marked handled, so a task queued
   before that work would be queued on every redelivery, for longer than e.g. Segment de-duplicates a `messageId`.
@@ -254,6 +255,114 @@ Every redelivery runs the handler again, so for a task that must run once per St
   `messageId`;
 - if the task sends to Segment, use `track_event_or_raise` so the Celery retry covers delivery. `track_event` only
   queues the event for analytics-python's background thread and swallows errors.
+
+### 28. View-only admins with history: subclass `ViewOnlyHistoryAdmin`
+
+Returning `False` from `has_add_permission`, `has_change_permission` and `has_delete_permission` makes a Django admin
+view-only, but not under `SimpleHistoryAdmin` (django-simple-history 3.13). Its version page
+(`<pk>/history/<history_id>/`, `history_form_view`) builds the form without Django's view-only exclusion, so it:
+
+- renders every field as an editable input, and every foreign key as a `<select>` listing every related row (for
+  example every `User`);
+- checks only the **view** permission, then saves a valid POST through `save_model()`. The Revert button is hidden,
+  but a hand-made POST still writes the row.
+
+`customer_billing.admin.ViewOnlyHistoryAdmin` makes every field read-only and refuses that POST. Use it for any
+view-only admin that keeps history, and test the POST to the version URL.
+
+### 29. Scheduled jobs that select by time window: anchor "now" to the schedule
+
+A cron job that picks records in `[now + lead, now + lead + interval)` covers each record exactly once only if
+consecutive runs start exactly one interval apart, and pods start late by a different few seconds or minutes each
+time. A later start leaves a gap between two runs' windows (nothing sent); an earlier one, an overlap (sent twice).
+Round `now` down to the scheduled unit, e.g. `timezone.now().replace(minute=0, second=0, microsecond=0)` for a job
+scheduled on the hour, and test two consecutive runs with different start delays (see `send_renewal_reminder_emails`).
+When the job selects from a local copy such as `StripeEventSummary` and queues a task, pass the task the value the
+record was selected by (e.g. the period end), and have the task skip when the source of truth no longer matches: the
+copy can be stale, and the task runs later.
+
+### 30. `stripe_api` getters are cached: call Stripe directly when a decision depends on current state
+
+The `@stripe_cache()` getters (`get_stripe_subscription`, `get_upcoming_invoice`, ...) return a copy up to 60s
+(`DEFAULT_STRIPE_CACHE_TIMEOUT`) old, so for a check like "is this still active?" call `stripe.<Resource>.retrieve`
+directly (see the cancel endpoint, and `_get_renewing_subscription` in `customer_billing/tasks.py`). The key holds
+every argument (`stripe_<function>_<first>:<rest>`), so each of a customer's subscriptions gets its own upcoming
+invoice; a one-argument key stays `stripe_<function>_<id>`, which the billing views rebuild to drop a cached customer.
+In tests, patch the getter, or patch the `stripe.<Resource>` call to return a real object built with
+`stripe.<Resource>.construct_from(data, stripe.api_key)`, not a plain dict. A dict has `.get` where a `StripeObject`
+doesn't, so it hides that bug, and it has no `.to_dict()`. Clear `TieredCache` before and after.
+
+### 31. Match a self-service renewal to a Stripe period with one helper
+
+A checkout intent can have more than one Stripe subscription, so a renewal belongs to a Stripe period only when it
+has the same `stripe_subscription_id` and its `effective_date` is on the period start's UTC date (ADR 0035). Use
+`SelfServiceSubscriptionRenewal.for_stripe_period()` for every such lookup instead of filtering
+`checkout_intent.renewals` by date, so all handlers agree on which renewal pays for which period. Read the period
+from a Stripe subscription payload with `customer_billing.utils.get_subscription_period()`: Stripe puts it on the
+subscription item, not the subscription.
+
+### 32. Read remote data before taking row locks; validation inside the lock reads the cache
+
+When a write under `select_for_update()` is validated against data from another service (e.g. `SubsidyAccessPolicy.save()`
+runs `clean_spend_limit()`, which reads the subsidy's `total_deposits` through `subsidy_record()`), fetch that data
+before `transaction.atomic()` opens, so the lock is never held across a network call:
+
+- **Clear the cache, then read.** `subsidy_record()` is request-cached and returns a cached record even with
+  `raise_on_error=True`, so call `policy.clear_cached_subsidy_record()` first. A record cached earlier in the request,
+  or by an earlier Celery task in the same worker, may predate the change you are about to rely on.
+- **Inside the block, validation reads the warm cache** and makes no network call. A failed read happens before any
+  write, so it is safe to retry.
+- **A validation failure may be a race, not a real failure.** The rows read under the lock can include a change whose
+  remote counterpart landed after your read (e.g. another top-up's spend-limit raise, without its deposit). Let the
+  block roll back, read the remote data again, and treat the failure as retryable if it changed. Only the check that
+  uses the remote data can fail this way: `full_clean()` keys its errors by field, so when that field (`spend_limit`)
+  isn't among them, another validator failed and a retry would fail the same way.
+- **Don't rely on the model's validation to refuse an unusable row.** `clean_spend_limit()` skips inactive budgets,
+  and nothing refuses a retired one, so check `policy.is_redemption_enabled` under the lock yourself.
+- **Lock rows in one fixed order** (e.g. the policy, then the top-up) and re-check the state under the lock, since the
+  record may have moved while you were reading.
+- **Call it outside any transaction.** Inside one, the block is a savepoint, and InnoDB keeps its row locks after the
+  savepoint rolls back, until the outer transaction ends.
+- **Testing:** under `TestCase`, `connection.in_atomic_block` is always `True`; use a `TransactionTestCase` and record
+  `connection.in_atomic_block` from the mocked client to prove the call happened outside the block. Example:
+  `customer_billing/top_up_fulfillment.py`, `docs/references/learner_credit_top_ups.md`.
+
+### 33. Waffle switches in tests: clear the request cache before relying on a class-level override
+
+`WaffleSwitch.is_enabled()` caches each switch's value in the `RequestCache`, and nothing clears it between tests.
+`override_waffle_switch` as a **context manager** writes its value into that cache (and leaves it there on exit);
+as a **class decorator** it only sets the switch in the database. So a test class decorated to turn a switch on
+reads a stale "off" if any earlier test read the switch while it was off, and fails only in some run orders.
+A class that relies on the decorator calls `RequestCache.clear_all_namespaces()` at the start of `setUp`, not only
+in a cleanup (see `TestAnnualRenewal`); a test that uses the context manager adds
+`self.addCleanup(RequestCache.clear_all_namespaces)`. In code, check a cheap pure condition before the switch
+(`is_renewed_term(...) and ssp_paid_renewal_enabled()`), so most events never read it.
+
+### 34. A task that waits for another webhook: bounded `self.retry(countdown=...)`, never `max_retries=`
+
+Stripe doesn't order webhook deliveries, so a task queued by one event can run before the handler of another has
+recorded what the task relies on (e.g. `invoice.payment_failed` setting `in_renewal_grace_period` after the
+`past_due` update queued the failed payment email). Bind the task (`bind=True`), check the stored state, and wait
+with `raise self.retry(countdown=...)` while `self.request.retries` is under a small constant; then fall back to
+what is true without that state (see `send_renewal_failed_payment_email_task`).
+
+- Don't pass `max_retries` to `self.retry`: Celery stores it on the shared task object as `override_max_retries`,
+  which then caps the autoretries (`LoggedTaskWithRetry.retry_kwargs`) of every later run of that task in the
+  worker. Keep the constant at most the task's `max_retries` (Celery's default, 3), or `self.retry` raises
+  `MaxRetriesExceededError` instead of reaching the fallback.
+- `self.request.retries` also counts autoretries of transient errors, so those shorten the wait. That is fine when
+  the fallback is safe.
+- In tests, `task.apply(args=..., throw=False)` runs the retries eagerly (without the countdown), so one test
+  drives the whole wait and fallback; wrap `retry` with `mock.patch.object(task, 'retry', wraps=task.retry)` to
+  assert the countdown.
+
+### 35. Trusted keys in caller-supplied metadata: set them on the server and drop the caller's
+
+The policy redeem endpoint forwards the request's free-form `metadata` to enterprise-subsidy, which stores it on the
+transaction. A learner can call that endpoint, so any key that downstream readers treat as a fact (like
+`approved_by`) must come from our own records, and a same-named key in the request must be removed, not just
+overwritten when we have a value. Strip it where the request enters (the request serializer), not in one policy
+type's `redeem()`, or the other policy types keep the hole. See `APPROVAL_METADATA_KEYS`.
 
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator

@@ -4,7 +4,7 @@ Stripe event handlers
 import logging
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import wraps
 from typing import NoReturn
 from uuid import UUID
@@ -16,7 +16,7 @@ from simple_history.utils import bulk_update_with_history
 
 from enterprise_access.apps.api_client.license_manager_client import LicenseManagerApiClient
 from enterprise_access.apps.customer_billing.constants import (
-    SUBSCRIPTION_ITEM_TYPE,
+    ANNUAL_RENEWAL_GRACE_PERIOD,
     CheckoutSegmentEvents,
     StripeInvoiceBillingReason,
     StripeSegmentEvents,
@@ -39,13 +39,23 @@ from enterprise_access.apps.customer_billing.tasks import (
     send_paid_subscription_ended_email_task,
     send_paid_subscription_renewal_notice_email_task,
     send_payment_receipt_email,
+    send_renewal_cancellation_confirmation_email_task,
+    send_renewal_failed_payment_email_task,
+    send_renewal_receipt_email_task,
+    send_renewal_reinstatement_email_task,
     send_trial_cancellation_email_task,
     send_trial_end_and_subscription_started_email_task,
     send_trial_ended_cancellation_email_task,
     send_trial_ending_reminder_email_task,
     send_trial_reinstatement_email_task
 )
-from enterprise_access.apps.customer_billing.utils import datetime_from_timestamp
+from enterprise_access.apps.customer_billing.utils import (
+    datetime_from_timestamp,
+    get_subscription_item_lines,
+    get_subscription_period,
+    get_subscription_term_line,
+    is_renewed_term
+)
 from enterprise_access.apps.track.segment import track_event
 from enterprise_access.toggles import ssp_paid_renewal_enabled
 
@@ -54,8 +64,8 @@ logger = logging.getLogger(__name__)
 # Invoice events whose payload carries the subscription details, under ``invoice.parent``.
 INVOICE_EVENT_TYPES = ('invoice.paid', 'invoice.created', 'invoice.payment_failed')
 
-# How long a paid plan stays active past its end date while its annual renewal invoice is unpaid.
-ANNUAL_RENEWAL_GRACE_PERIOD = timedelta(days=7)
+# Stripe cancellation reasons for a subscription whose current period was not paid for.
+UNPAID_CANCELLATION_REASONS = ('payment_disputed', 'payment_failed')
 
 
 class CheckoutIntentLookupError(Exception):
@@ -266,7 +276,8 @@ def cancel_all_future_plans(checkout_intent, include_processed=True):
 
     By default this includes processed renewals, whose renewed plan is the one currently in effect, which is
     what a canceled subscription needs. Pass ``include_processed=False`` to only deactivate plans that have not
-    started yet, keeping the current paid plan active (e.g. through an annual renewal's grace period).
+    started yet, keeping the current paid plan active (e.g. through an annual renewal's grace period, or until
+    period end after an early deletion). License Manager expires kept plans on their expiration date.
     Renewals without a renewed plan yet are skipped.
     """
     renewals = checkout_intent.renewals.filter(renewed_subscription_plan_uuid__isnull=False)
@@ -289,6 +300,71 @@ def cancel_all_future_plans(checkout_intent, include_processed=True):
         logger.info('Future plan %s de-activated for Checkout Intent %s', deactivated_plan_uuid, checkout_intent.uuid)
 
     return deactivated
+
+
+def _get_deletion_time(subscription: dict) -> datetime:
+    """Return when Stripe ended the subscription, falling back to now."""
+    ended_at = subscription.get('ended_at')
+    return datetime_from_timestamp(ended_at) if ended_at else timezone.now()
+
+
+def _current_period_was_paid(subscription: dict) -> bool:
+    """
+    Return True if a processed renewal starts the subscription's current period, i.e. that period was paid.
+
+    Stripe moves the period to the next term before charging it: about an hour before a renewal invoice is
+    charged, and at trial end before the first paid invoice is charged.
+    """
+    period_start, _ = get_subscription_period(subscription)
+    if not period_start:
+        return False
+    renewals = SelfServiceSubscriptionRenewal.for_stripe_period(subscription['id'], period_start)
+    return renewals.filter(processed_at__isnull=False).exists()
+
+
+def _was_paid_up_when_deleted(checkout_intent: CheckoutIntent, previous_summary, subscription: dict) -> bool:
+    """
+    Return True if the deleted subscription was active and its current period was paid (switch on only).
+
+    False for a trial, a renewal grace period, a period not charged yet, or a deletion for a failed or
+    disputed payment. The stored grace flag also catches a failed renewal charge whose ``past_due`` update
+    has not been processed yet; Stripe has then already moved ``current_period_end`` to the unpaid next term.
+    """
+    if not ssp_paid_renewal_enabled() or checkout_intent.in_renewal_grace_period:
+        return False
+    if not previous_summary or previous_summary.subscription_status != StripeSubscriptionStatus.ACTIVE:
+        return False
+    if (subscription.get('cancellation_details') or {}).get('reason') in UNPAID_CANCELLATION_REASONS:
+        return False
+    return _current_period_was_paid(subscription)
+
+
+def _get_paid_access_end_after_early_deletion(subscription: dict, paid_up: bool) -> datetime | None:
+    """
+    Return when paid access ends for a paid-up subscription Stripe deleted before its period end, or None.
+
+    Compares with Stripe's ``ended_at``, not now, so a late or replayed webhook gives the same answer.
+    """
+    if not paid_up:
+        return None
+    _, current_period_end = get_subscription_period(subscription)
+    if current_period_end and current_period_end > _get_deletion_time(subscription):
+        return current_period_end
+    return None
+
+
+def _get_cancel_date_after_deletion(
+    subscription: dict, paid_up: bool, access_ends_at: datetime | None,
+) -> datetime | None:
+    """
+    Return the cancel date to keep on the renewals after a deletion, or None to clear it.
+
+    The admin portal card shows Pending Cancellation until this date and Canceled after it. Kept only with the
+    switch on for a paid-up subscription: ``access_ends_at`` after an early deletion, else the deletion time.
+    """
+    if not paid_up:
+        return None
+    return access_ends_at or _get_deletion_time(subscription)
 
 
 def _update_renewal_cancellation_state(
@@ -339,6 +415,15 @@ def _try_enable_pending_updates(stripe_subscription_id):
         logger.error('Failed to enable pending updates for subscription %s: %s', stripe_subscription_id, e)
 
 
+def _event_already_handled(event: stripe.Event) -> bool:
+    """
+    Whether this Stripe event was already handled, i.e. this delivery repeats one that succeeded (e.g. when our
+    response was lost). A delivery whose handler failed is not marked handled, so its retry is not a repeat
+    (architecture pattern #27).
+    """
+    return StripeEventData.objects.filter(event_id=event.id, handled_at__isnull=False).exists()
+
+
 def _queue_checkout_segment_event(event, event_name, checkout_intent, subscription_id, **task_kwargs):
     """
     Queue a server-side checkout Segment event, if FEATURE_SSP_CHECKOUT_SEGMENT_EVENTS_V2 is on.
@@ -351,7 +436,7 @@ def _queue_checkout_segment_event(event, event_name, checkout_intent, subscripti
     """
     if not settings.FEATURE_SSP_CHECKOUT_SEGMENT_EVENTS_V2:
         return
-    if StripeEventData.objects.filter(event_id=event.id, handled_at__isnull=False).exists():
+    if _event_already_handled(event):
         logger.info('Stripe event %s was already handled; not queuing Segment event %s again', event.id, event_name)
         return
     send_checkout_segment_event_task.delay(event_name, checkout_intent.id, subscription_id, **task_kwargs)
@@ -427,7 +512,7 @@ def _valid_invoice_event_type(event: stripe.Event):
     """
     invoice = event.data.object
     try:
-        return bool(_subscription_item_lines(invoice.to_dict()))
+        return bool(get_subscription_item_lines(invoice.to_dict()))
     except (AttributeError, KeyError, IndexError, TypeError):
         return False
 
@@ -465,22 +550,13 @@ def _subscription_is_canceled(checkout_intent: CheckoutIntent, invoice) -> bool:
     ).exists()
 
 
-def _subscription_item_lines(invoice_dict: dict) -> list[dict]:
-    """
-    Return the invoice lines that bill a subscription item. One-off invoice items (e.g. adjustments) are left out.
-    """
-    lines = (invoice_dict.get('lines') or {}).get('data') or []
-    return [line for line in lines if (line.get('parent') or {}).get('type') == SUBSCRIPTION_ITEM_TYPE]
-
-
 def _renewal_invoice_line(invoice_dict: dict, checkout_intent: CheckoutIntent) -> dict:
     """
     Return the invoice line that bills the renewed subscription term: the first subscription item line that is
     not a proration.
     """
-    for line in _subscription_item_lines(invoice_dict):
-        if not line['parent'].get('subscription_item_details', {}).get('proration'):
-            return line
+    if line := get_subscription_term_line(invoice_dict):
+        return line
     _halt_annual_renewal('the invoice has no subscription term line', checkout_intent, invoice_dict['id'])
 
 
@@ -563,7 +639,7 @@ def resolve_renewal_product(checkout_intent: CheckoutIntent, invoice) -> SspProd
     # Lines carry only the Price ID, not a Price object (see "Gotchas" in docs/references/ssp_annual_renewals.md).
     price_ids = {
         price_id
-        for line in _subscription_item_lines(invoice_dict)
+        for line in get_subscription_item_lines(invoice_dict)
         if (price_id := ((line.get('pricing') or {}).get('price_details') or {}).get('price'))
     }
     if not price_ids:
@@ -675,6 +751,30 @@ def _set_renewal_grace_period(checkout_intent: CheckoutIntent, invoice_id: str |
     _log_renewal(logging.INFO, outcome, checkout_intent, invoice_id)
 
 
+def _queue_email_once_per_event(event: stripe.Event, task, **task_kwargs) -> None:
+    """
+    Queue an email task unless this Stripe event was already handled.
+
+    Stripe can deliver an event more than once (e.g. when our response is lost), and the handlers decide most
+    emails by comparing with the event before it, which a redelivery repeats, so the email would be sent again.
+    A delivery whose handler failed is not marked handled, so its retry still queues the email; queue it as late
+    as the handler allows (architecture pattern #27). Used for the renewal campaigns of a renewed term.
+    """
+    if _event_already_handled(event):
+        logger.info('Stripe event %s was already handled; not queuing %s again', event.id, task.name)
+        return
+    task.delay(**task_kwargs)
+
+
+def _sends_renewal_term_emails(subscription: dict) -> bool:
+    """
+    Whether a paid subscription's cancellation, reinstatement and failed payment emails use the renewal campaigns:
+    it is in a renewed term (year 2 or later) and the ``ssp_paid_renewal`` switch is on. The trial and the first
+    paid year always get the emails from before automated renewals, as does every term with the switch off.
+    """
+    return is_renewed_term(subscription) and ssp_paid_renewal_enabled()
+
+
 def _send_payment_receipt(invoice, checkout_intent: CheckoutIntent) -> None:
     send_payment_receipt_email.delay(
         invoice_id=invoice.id,
@@ -685,7 +785,10 @@ def _send_payment_receipt(invoice, checkout_intent: CheckoutIntent) -> None:
 
 
 def _send_annual_renewal_emails(invoice, checkout_intent: CheckoutIntent) -> None:
-    """Email the admins the payment receipt and the renewal notice for a paid annual renewal invoice."""
+    """
+    Email the admins the payment receipt and the renewal notice for a paid annual renewal invoice that the
+    ``ssp_paid_renewal`` switch left unprocessed. A processed renewal sends the renewal receipt instead.
+    """
     _send_payment_receipt(invoice, checkout_intent)
     send_paid_subscription_renewal_notice_email_task.delay(
         checkout_intent_id=checkout_intent.id,
@@ -705,7 +808,7 @@ def _process_annual_renewal(
     Creates a License Manager SubscriptionPlanRenewal without a renewed plan (License Manager creates it from
     year 1 when processing: same product, enterprise catalog and catalog query), tracks it in a
     SelfServiceSubscriptionRenewal keyed by the invoice, processes it, activates the new plan and emails the
-    admins the receipt and renewal notice.
+    admins the renewal receipt.
 
     Year 2 runs over the invoice line's period: it starts at year 1's original end date and ends at Stripe's
     term end, so a payment that clears during the grace period keeps the original dates.
@@ -722,7 +825,7 @@ def _process_annual_renewal(
         _log_renewal(logging.INFO, 'already_processed', checkout_intent, stripe_invoice_id, f'renewal_id={renewal.id}')
         return
     if _subscription_is_canceled(checkout_intent, invoice):
-        # customer.subscription.deleted already ended the subscription and deactivated its plans. Don't renew
+        # customer.subscription.deleted already ended the subscription. Don't renew
         # it, and don't fail the webhook: retries can't change this. The customer may have paid, so CS has to
         # refund or reinstate by hand.
         _log_renewal(
@@ -788,11 +891,16 @@ def _process_annual_renewal(
         str(renewal.prior_subscription_plan_uuid),
         expiration_date=renewal.effective_date.isoformat(),
     )
-    # Before the processed checkpoint, so a failure in between (e.g. a broker error queuing an email) is
-    # retried: a replay of a processed renewal does nothing. A retry can repeat an email that was already
-    # queued: the receipt if queuing the notice failed, or both if the checkpoint save failed (pattern #27).
+    # Before the processed checkpoint, so a failure in between (e.g. a broker error queuing the email) is
+    # retried: a replay of a processed renewal does nothing. A retry repeats the receipt if it was queued and
+    # the checkpoint save then failed (pattern #27).
     _set_renewal_grace_period(checkout_intent, stripe_invoice_id, False)
-    _send_annual_renewal_emails(invoice, checkout_intent)
+    # Only once next year's plan exists, so the receipt never confirms a renewal that failed to provision. It
+    # replaces the payment receipt and renewal notice that a first paid year, or a renewal with the switch off, gets.
+    _queue_email_once_per_event(
+        event, send_renewal_receipt_email_task,
+        checkout_intent_id=checkout_intent.id, invoice_data=invoice.to_dict(),
+    )
     renewal.mark_as_processed()
     _log_renewal(
         logging.INFO, 'processed', checkout_intent, stripe_invoice_id,
@@ -810,11 +918,11 @@ def _handle_annual_renewal_invoice_paid(
     """
     Handle a paid annual renewal invoice.
 
-    With the ``ssp_paid_renewal`` switch on, renew onto next year's plan, then email the admins (see
-    ``_process_annual_renewal`` for when the emails go out on a retry).
+    With the ``ssp_paid_renewal`` switch on, renew onto next year's plan, then email the admins the renewal receipt
+    (see ``_process_annual_renewal`` for when it goes out on a retry).
 
-    With the switch off, keep the behaviour from before automated renewals: email the admins and log an error,
-    so the renewal is noticed and handled by hand.
+    With the switch off, keep the behaviour from before automated renewals: email the admins the payment receipt
+    and renewal notice and log an error, so the renewal is noticed and handled by hand.
     """
     if not ssp_paid_renewal_enabled():
         _log_renewal(
@@ -953,7 +1061,16 @@ def _handle_subscription_updated_status_updates(
                 subscription.id,
                 checkout_intent.id,
             )
-        send_billing_error_email_task.delay(checkout_intent_id=checkout_intent.id)
+        if _sends_renewal_term_emails(subscription.to_dict()):
+            # A failed charge in a renewed term starts the grace week. The task falls back to the billing error
+            # email if the failing invoice isn't the renewal invoice (e.g. a mid-term change).
+            _queue_email_once_per_event(
+                event, send_renewal_failed_payment_email_task,
+                checkout_intent_id=checkout_intent.id,
+                stripe_subscription_id=subscription.id,
+            )
+        else:
+            send_billing_error_email_task.delay(checkout_intent_id=checkout_intent.id)
 
 
 class StripeEventHandler:
@@ -1123,7 +1240,7 @@ class StripeEventHandler:
         # Extract the invoice period start from line items to match against renewal effective_date
         try:
             # Not lines[0]: Stripe lists pending invoice items, such as adjustments, first.
-            invoice_period_start = _subscription_item_lines(invoice.to_dict())[0]['period']['start']
+            invoice_period_start = get_subscription_item_lines(invoice.to_dict())[0]['period']['start']
         except (KeyError, IndexError, TypeError):
             logger.error(
                 '[StripeEventHandler] invoice.created event %s missing period start in line items',
@@ -1134,12 +1251,8 @@ class StripeEventHandler:
         invoice_period_start_dt = datetime_from_timestamp(invoice_period_start)
 
         # Find the renewal that matches this invoice's subscription and effective date
-        renewal = SelfServiceSubscriptionRenewal.objects.filter(
-            stripe_subscription_id=stripe_subscription_id,
-            # Safe comparison because both sides use a UTC date conversion.
-            # - `effective_date__date` uses UTC because of the django settings USE_TZ=True & TIME_ZONE="UTC".
-            # - `invoice_period_start_dt.date()` uses UTC because datetime_from_timestamp returns UTC.
-            effective_date__date=invoice_period_start_dt.date(),
+        renewal = SelfServiceSubscriptionRenewal.for_stripe_period(
+            stripe_subscription_id, invoice_period_start_dt,
         ).first()
 
         if not renewal:
@@ -1323,6 +1436,14 @@ class StripeEventHandler:
                     checkout_intent_id=checkout_intent.id,
                     cancel_at_timestamp=current_cancel_at,
                 )
+            elif current_status == StripeSubscriptionStatus.ACTIVE and _sends_renewal_term_emails(subscription):
+                logger.info(f"Queuing renewal cancellation email for checkout_intent.id={checkout_intent.id}")
+                _queue_email_once_per_event(
+                    event, send_renewal_cancellation_confirmation_email_task,
+                    checkout_intent_id=checkout_intent.id,
+                    stripe_subscription_id=subscription['id'],
+                    canceled_at_timestamp=event.created,
+                )
             elif current_status == StripeSubscriptionStatus.ACTIVE:
                 logger.info(f"Queuing paid cancellation email for checkout_intent.id={checkout_intent.id}")
                 send_paid_cancellation_email_task.delay(
@@ -1339,6 +1460,13 @@ class StripeEventHandler:
             # Other statuses (e.g. past_due, paused, unpaid) are intentionally not notified.
             if current_status == StripeSubscriptionStatus.TRIALING:
                 send_trial_reinstatement_email_task.delay(checkout_intent_id=checkout_intent.id)
+            elif current_status == StripeSubscriptionStatus.ACTIVE and _sends_renewal_term_emails(subscription):
+                _queue_email_once_per_event(
+                    event, send_renewal_reinstatement_email_task,
+                    checkout_intent_id=checkout_intent.id,
+                    stripe_subscription_id=subscription['id'],
+                    reinstated_at_timestamp=event.created,
+                )
             elif current_status == StripeSubscriptionStatus.ACTIVE:
                 send_paid_reinstatement_email_task.delay(checkout_intent_id=checkout_intent.id)
 
@@ -1366,6 +1494,16 @@ class StripeEventHandler:
             "Subscription %s status was deleted via event %s", subscription['id'], event.id,
         )
 
+        previous_summary = checkout_intent.previous_summary(event, stripe_object_type='subscription')
+        paid_up = _was_paid_up_when_deleted(checkout_intent, previous_summary, subscription)
+        access_ends_at = _get_paid_access_end_after_early_deletion(subscription, paid_up)
+        if access_ends_at:
+            logger.info(
+                "Subscription %s was deleted before its current period end (CheckoutIntent %s). "
+                "The current paid plan stays active until %s; after that, enrollments move to Audit.",
+                subscription['id'], checkout_intent.uuid, access_ends_at,
+            )
+
         cancellation_details = subscription.get('cancellation_details')
         # Track cancellation event if cancellation details are present
         if cancellation_details:
@@ -1373,7 +1511,13 @@ class StripeEventHandler:
 
         enterprise_uuid = checkout_intent.enterprise_uuid
         if enterprise_uuid:
-            cancel_all_future_plans(checkout_intent)
+            # paid_up already implies the switch is on; the grace flag can outlive the switch, so check it here.
+            if paid_up or (ssp_paid_renewal_enabled() and checkout_intent.in_renewal_grace_period):
+                # Keep the current paid plan until its expiration date (the grace end in a grace period);
+                # deactivate only plans not started yet. Anything else, e.g. a failed mid-term invoice, ends now.
+                cancel_all_future_plans(checkout_intent, include_processed=False)
+            else:
+                cancel_all_future_plans(checkout_intent)
         else:
             logger.error(
                 (
@@ -1383,14 +1527,18 @@ class StripeEventHandler:
                 subscription['id'],
                 checkout_intent.id,
             )
-        _update_renewal_cancellation_state(checkout_intent, is_canceled=True, subscription_cancel_at=None)
+        _update_renewal_cancellation_state(
+            checkout_intent,
+            is_canceled=True,
+            subscription_cancel_at=_get_cancel_date_after_deletion(subscription, paid_up, access_ends_at),
+        )
         _set_renewal_grace_period(checkout_intent, None, False)
 
-        previous_summary = checkout_intent.previous_summary(event, stripe_object_type='subscription')
         if previous_summary:
             if previous_summary.subscription_status == StripeSubscriptionStatus.ACTIVE:
                 # https://docs.stripe.com/api/subscriptions/object#subscription_object-ended_at
-                ended_at = subscription.get("ended_at") or timezone.now().timestamp()
+                # After an early deletion the emails give the date access actually ends.
+                ended_at = (access_ends_at or _get_deletion_time(subscription)).timestamp()
                 logger.info(
                     "Queuing cancelation finalization email for checkout_intent uuid=%s",
                     checkout_intent.uuid,

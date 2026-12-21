@@ -77,7 +77,7 @@ def get_or_create_enterprise_admin_users(enterprise_customer_uuid, user_emails):
                 'Provisioning: created admin %s for customer %s', user_email, enterprise_customer_uuid,
             )
         except APIClientException as exc:
-            if exc.__cause__.response.status_code == status.HTTP_404_NOT_FOUND:  # pylint: disable=no-member
+            if exc.__cause__.response.status_code == status.HTTP_404_NOT_FOUND:
                 result = _try_create_pending_admin(client, enterprise_customer_uuid, user_email)
                 if result:
                     created_admins.append({'user_email': user_email})

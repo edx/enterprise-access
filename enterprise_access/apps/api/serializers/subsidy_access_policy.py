@@ -16,6 +16,7 @@ from rest_framework import serializers
 from enterprise_access.apps.api.serializers.subsidy_requests import LearnerCreditRequestSerializer
 from enterprise_access.apps.content_assignments.content_metadata_api import get_content_metadata_for_assignments
 from enterprise_access.apps.subsidy_access_policy.constants import (
+    APPROVAL_METADATA_KEYS,
     CENTS_PER_DOLLAR,
     SORT_BY_ENROLLMENT_COUNT,
     PolicyTypes
@@ -179,6 +180,7 @@ class SubsidyAccessPolicyResponseSerializer(serializers.ModelSerializer):
             'active',
             'retired',
             'retired_at',
+            'is_multi_plan_eligible',
             'enterprise_customer_uuid',
             'catalog_uuid',
             'subsidy_uuid',
@@ -353,6 +355,15 @@ class SubsidyAccessPolicyRedeemRequestSerializer(serializers.Serializer):
     content_key = ContentKeyField(required=True)
     metadata = serializers.JSONField(required=False, allow_null=True)
 
+    def validate_metadata(self, value):
+        """
+        Drop ``approved_by`` and ``approved_on``: learners call this endpoint, and enterprise-subsidy shows those keys
+        to admins as who approved the spend. Only the assigned policy sets them, from the approval record.
+        """
+        if isinstance(value, dict):
+            return {key: item for key, item in value.items() if key not in APPROVAL_METADATA_KEYS}
+        return value
+
 
 # pylint: disable=abstract-method
 class SubsidyAccessPolicyListRequestSerializer(serializers.Serializer):
@@ -428,6 +439,44 @@ class SubsidyAccessPolicyCanRequestRequestSerializer(serializers.Serializer):
         required=False,
         help_text='The user identifier for which requestability will be queried (only applicable to staff users).',
     )
+
+
+class StrictBooleanField(serializers.BooleanField):
+    """
+    A BooleanField that accepts only JSON ``true`` or ``false``, not the strings and numbers DRF's field coerces.
+    """
+
+    def to_internal_value(self, data):
+        """Refuse anything but a bool."""
+        if not isinstance(data, bool):
+            self.fail('invalid', input=data)
+        return data
+
+
+# pylint: disable=abstract-method
+class SubsidyAccessPolicyMultiPlanFundingRequestSerializer(serializers.Serializer):
+    """
+    Request serializer to opt a budget in to or out of multi-plan funding.
+
+    For view: SubsidyAccessPolicyViewSet.multi_plan_funding
+    """
+
+    is_multi_plan_eligible = StrictBooleanField(
+        required=True,
+        help_text='True to let this budget fund part of an enrollment that one budget cannot pay alone.',
+    )
+
+
+# pylint: disable=abstract-method
+class SubsidyAccessPolicyMultiPlanFundingErrorResponseSerializer(serializers.Serializer):
+    """
+    Response serializer for a refused multi-plan funding change (422).
+
+    For view: SubsidyAccessPolicyViewSet.multi_plan_funding
+    """
+
+    error_code = serializers.CharField(help_text='multi_plan_funding_disabled or budget_not_multi_plan_eligible.')
+    detail = serializers.CharField(help_text='Why the change was refused.')
 
 
 # pylint: disable=abstract-method
@@ -586,7 +635,8 @@ class SubsidyAccessPolicyRedeemableResponseSerializer(serializers.ModelSerialize
 
     class Meta:
         model = SubsidyAccessPolicy
-        exclude = ('created', 'modified')
+        # is_multi_plan_eligible is admin configuration; learner responses keep their shape.
+        exclude = ('created', 'modified', 'is_multi_plan_eligible')
 
     def get_policy_redemption_url(self, obj):
         """

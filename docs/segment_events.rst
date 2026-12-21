@@ -77,3 +77,48 @@ All events for ``subsidy_request.SubsidyRequestCustomerConfiguration`` contain t
 - **subsidy_type**: The subisdy type that can be requested
 
 - **changed_by_lms_user_id**: The LMS user id of the user that changed this configuration
+
+
+Multi-plan learner credit funding
+---------------------------------
+
+**Provisional:** the names and properties below are assumed until OQ-22 (multi-plan funding tech spec) confirms
+them, and nothing sends these events yet. Unlike the events above, the names don't follow the
+``[model]-lifecycle`` pattern. Details: ``docs/references/multi_plan_funding_events.md``.
+
+* edx.server.enterprise-access.multi-plan-funding.funded - emitted when an enrollment paid from two learner credit
+  budgets (a split) commits
+* edx.server.enterprise-access.multi-plan-funding.rejected - emitted when redeem-time planning rejects a split; never
+  from can-redeem
+
+All amounts are integers in USD cents, UUIDs are strings and expirations are UTC ISO 8601 strings, e.g.
+``2026-12-31T00:00:00Z`` (null for a subsidy that never expires). Both events contain:
+
+- **enterprise_customer_uuid**: The UUID of the enterprise customer
+
+- **lms_user_id**: The LMS user id of the learner
+
+- **content_key**: The key of the content being redeemed
+
+``funded`` also contains:
+
+- **total_price_cents**: The content's price, which the legs sum to
+
+- **split_record_uuid**: The UUID of the split record in enterprise-subsidy (``SplitEnrollmentRecord``)
+
+- **legs**: One object per budget charged, in draw order: ``leg_order`` (1 is the primary),
+  ``subsidy_access_policy_uuid``, ``subsidy_uuid``, ``quantity_cents``, ``spend_available_before_cents`` (when the
+  plan was made) and ``subsidy_expiration``
+
+- **candidates**: Every budget the planner could have drawn from, in draw order: ``subsidy_access_policy_uuid``,
+  ``subsidy_uuid``, ``subsidy_expiration``, ``spend_available_cents``, ``chosen`` (true for a leg) and ``skip_reason``
+  (``same_subsidy_as_primary`` or ``not_needed``; null for a leg)
+
+- **primary_spend_available_after_cents**: The primary budget's spend available, read fresh after the split
+  committed. It should be 0: the primary is always drained first
+
+``rejected`` also contains:
+
+- **reason_code**: ``no_eligible_secondary``, ``insufficient_combined_balance`` or ``learner_spend_limit``
+
+- **evaluated_budget_uuids**: The UUIDs of the budgets the planner evaluated, in evaluation order

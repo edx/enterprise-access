@@ -17,6 +17,7 @@ from enterprise_access.apps.subsidy_request.models import (
     SubsidyRequest,
     SubsidyRequestCustomerConfiguration
 )
+from enterprise_access.toggles import multi_plan_funding_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,7 @@ class SubsidyRequestCustomerConfigurationSerializer(serializers.ModelSerializer)
     Serializer for the `SubsidyRequestCustomerConfiguration` model.
     """
     changed_by_lms_user_id = serializers.IntegerField(read_only=True, source="changed_by.lms_user_id", allow_null=True)
+    enable_multi_plan_funding = serializers.SerializerMethodField()
 
     class Meta:
         model = SubsidyRequestCustomerConfiguration
@@ -120,8 +122,12 @@ class SubsidyRequestCustomerConfigurationSerializer(serializers.ModelSerializer)
             'enterprise_customer_uuid',
             'subsidy_requests_enabled',
             'subsidy_type',
-            'changed_by_lms_user_id'
+            'changed_by_lms_user_id',
+            'enable_multi_plan_funding',
         ]
+
+    def get_enable_multi_plan_funding(self, obj) -> bool:
+        return multi_plan_funding_enabled() and obj.enable_multi_plan_funding
 
     def update(self, instance, validated_data):
         # Pop enterprise_customer_uuid so that it's read-only for updates.

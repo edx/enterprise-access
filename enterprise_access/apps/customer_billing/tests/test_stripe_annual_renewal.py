@@ -83,6 +83,10 @@ class TestAnnualRenewal(TestCase):
 
     def setUp(self):
         super().setUp()
+        # WaffleSwitch.is_enabled() caches its value in the request cache, which tests don't clear between them,
+        # and the class decorator only sets the switch in the database. Clear it first, so a value an earlier test
+        # cached (e.g. off) can't hide the switch being on.
+        RequestCache.clear_all_namespaces()
         # override_waffle_switch used as a context manager leaves its value in the request cache.
         self.addCleanup(RequestCache.clear_all_namespaces)
         self.checkout_intent = None
@@ -116,6 +120,7 @@ class TestAnnualRenewal(TestCase):
         self._patch('enterprise_access.apps.customer_billing.models.get_cached_academy_data', side_effect=_academy_data)
         self.mock_receipt_email = self._patch(f'{HANDLERS_MODULE}.send_payment_receipt_email')
         self.mock_renewal_email = self._patch(f'{HANDLERS_MODULE}.send_paid_subscription_renewal_notice_email_task')
+        self.mock_renewal_receipt = self._patch(f'{HANDLERS_MODULE}.send_renewal_receipt_email_task')
         self.mock_lm_client = self._patch(f'{HANDLERS_MODULE}.LicenseManagerApiClient', autospec=True).return_value
         self.mock_lm_client.create_subscription_plan_renewal.return_value = {'id': 777}
         self.mock_lm_client.process_subscription_plan_renewal.return_value = {
@@ -269,6 +274,23 @@ class TestAnnualRenewal(TestCase):
         self.mock_lm_client.process_subscription_plan_renewal.assert_not_called()
         self.mock_lm_client.update_subscription_plan.assert_not_called()
         self.assertFalse(SelfServiceSubscriptionRenewal.objects.filter(stripe_invoice_id=RENEWAL_INVOICE_ID).exists())
+        self._assert_no_renewal_emails()
+
+    def _assert_no_renewal_emails(self):
+        """Assert that no email of a paid renewal invoice was queued, of either the current or the earlier kind."""
+        self.mock_renewal_receipt.delay.assert_not_called()
+        self.mock_renewal_email.delay.assert_not_called()
+        self.mock_receipt_email.delay.assert_not_called()
+
+    def _assert_renewal_receipt_queued(self, times=1):
+        """
+        Assert that a processed renewal queued the renewal receipt ``times`` times for its invoice, and not the
+        payment receipt and renewal notice of a first paid year or of a renewal with the switch off.
+        """
+        self.assertEqual(self.mock_renewal_receipt.delay.call_count, times)
+        for call in self.mock_renewal_receipt.delay.call_args_list:
+            self.assertEqual(call.kwargs['checkout_intent_id'], self.checkout_intent.id)
+            self.assertEqual(call.kwargs['invoice_data']['id'], RENEWAL_INVOICE_ID)
         self.mock_renewal_email.delay.assert_not_called()
         self.mock_receipt_email.delay.assert_not_called()
 
@@ -318,9 +340,7 @@ class TestAnnualRenewal(TestCase):
         self.assertEqual(renewal.stripe_subscription_id, STRIPE_SUBSCRIPTION_ID)
         self.assertEqual(renewal.effective_date, self.period_start)
         self.assertIsNotNone(renewal.processed_at)
-        self.mock_renewal_email.delay.assert_called_once()
-        self.mock_receipt_email.delay.assert_called_once()
-        self.assertEqual(self.mock_receipt_email.delay.call_args.kwargs['invoice_id'], RENEWAL_INVOICE_ID)
+        self._assert_renewal_receipt_queued()
 
     @ddt.data(
         {'lookup_key': 'unchanged', 'metadata': {}},
@@ -424,16 +444,14 @@ class TestAnnualRenewal(TestCase):
         with self.assertLogs(HANDLERS_MODULE, level='INFO') as logs:
             StripeEventHandler.dispatch(self._renewal_invoice_event())
             self.mock_lm_client.reset_mock()
-            self.mock_renewal_email.reset_mock()
-            self.mock_receipt_email.reset_mock()
+            self.mock_renewal_receipt.reset_mock()
 
             StripeEventHandler.dispatch(self._renewal_invoice_event())
 
         self.mock_lm_client.create_subscription_plan_renewal.assert_not_called()
         self.mock_lm_client.process_subscription_plan_renewal.assert_not_called()
         self.mock_lm_client.update_subscription_plan.assert_not_called()
-        self.mock_renewal_email.delay.assert_not_called()
-        self.mock_receipt_email.delay.assert_not_called()
+        self._assert_no_renewal_emails()
         self.assertEqual(SelfServiceSubscriptionRenewal.objects.filter(stripe_invoice_id=RENEWAL_INVOICE_ID).count(), 1)
 
         audit_logs = [line for line in logs.output if '[SSPAnnualRenewal]' in line]
@@ -447,29 +465,25 @@ class TestAnnualRenewal(TestCase):
             self.assertIn(f'invoice_id={RENEWAL_INVOICE_ID}', line)
         self.assertIn(f'renewed_plan_uuid={self.year_two_plan_uuid}', audit_logs[2])
 
-    @ddt.data('receipt', 'notice')
-    def test_broker_error_queuing_an_email_is_retried_with_the_emails(self, failing_email):
+    def test_broker_error_queuing_the_receipt_is_retried_with_the_receipt(self):
         """
-        A broker error while queuing a renewal email fails the webhook before the renewal is marked processed,
-        so Stripe's retry finishes the renewal and sends both emails instead of skipping it as already processed.
+        A broker error while queuing the renewal receipt fails the webhook before the renewal is marked processed,
+        so Stripe's retry finishes the renewal and sends the receipt instead of skipping it as already processed.
         """
         self._set_up_paid_subscriber()
-        failing_mock = self.mock_receipt_email if failing_email == 'receipt' else self.mock_renewal_email
-        failing_mock.delay.side_effect = [Exception('broker is down'), None]
+        self.mock_renewal_receipt.delay.side_effect = [Exception('broker is down'), None]
 
         with self.assertRaises(Exception):
             StripeEventHandler.dispatch(self._renewal_invoice_event())
         renewal = SelfServiceSubscriptionRenewal.objects.get(stripe_invoice_id=RENEWAL_INVOICE_ID)
         self.assertIsNone(renewal.processed_at)
 
-        self.mock_receipt_email.reset_mock(side_effect=True)
-        self.mock_renewal_email.reset_mock(side_effect=True)
+        self.mock_renewal_receipt.reset_mock(side_effect=True)
         StripeEventHandler.dispatch(self._renewal_invoice_event())
 
         renewal.refresh_from_db()
         self.assertIsNotNone(renewal.processed_at)
-        self.mock_receipt_email.delay.assert_called_once()
-        self.mock_renewal_email.delay.assert_called_once()
+        self._assert_renewal_receipt_queued()
 
     @ddt.data('invoice.paid', 'invoice.created')
     def test_renewal_term_comes_from_the_subscription_item_line(self, event_type):
@@ -560,8 +574,7 @@ class TestAnnualRenewal(TestCase):
         renewal = SelfServiceSubscriptionRenewal.objects.get(stripe_invoice_id=RENEWAL_INVOICE_ID)
         self.assertIsNone(renewal.processed_at)
         self.mock_lm_client.update_subscription_plan.assert_not_called()
-        self.mock_receipt_email.delay.assert_not_called()
-        self.mock_renewal_email.delay.assert_not_called()
+        self._assert_no_renewal_emails()
 
     @ddt.data(
         # License Manager failed to process the renewal.
@@ -576,7 +589,7 @@ class TestAnnualRenewal(TestCase):
         """
         A renewal that failed part way is finished by Stripe's retry on the same License Manager renewal and year 2
         plan: no second renewal is created (License Manager returns an already processed renewal unchanged). The
-        failed attempt sends no emails; the retry clears the grace flag and sends them once.
+        failed attempt sends no emails; the retry clears the grace flag and sends the renewal receipt once.
         """
         self._set_up_paid_subscriber()
         self.checkout_intent.in_renewal_grace_period = True
@@ -591,8 +604,7 @@ class TestAnnualRenewal(TestCase):
         self.assertIsNone(renewal.processed_at)
         self.checkout_intent.refresh_from_db()
         self.assertTrue(self.checkout_intent.in_renewal_grace_period)
-        self.mock_receipt_email.delay.assert_not_called()
-        self.mock_renewal_email.delay.assert_not_called()
+        self._assert_no_renewal_emails()
 
         self.mock_lm_client.reset_mock()
         StripeEventHandler.dispatch(self._renewal_invoice_event())
@@ -608,8 +620,7 @@ class TestAnnualRenewal(TestCase):
         self.assertEqual(renewal.renewed_subscription_plan_uuid, self.year_two_plan_uuid)
         self.checkout_intent.refresh_from_db()
         self.assertFalse(self.checkout_intent.in_renewal_grace_period)
-        self.mock_receipt_email.delay.assert_called_once()
-        self.mock_renewal_email.delay.assert_called_once()
+        self._assert_renewal_receipt_queued()
 
     def test_retry_links_the_license_manager_renewal_when_the_local_save_fails(self):
         """
@@ -631,8 +642,7 @@ class TestAnnualRenewal(TestCase):
         self.assertIn(f'prior_plan_uuid={self.year_one_plan_uuid}', lm_renewal_logs[0])
         self.assertFalse(SelfServiceSubscriptionRenewal.objects.filter(stripe_invoice_id=RENEWAL_INVOICE_ID).exists())
         self.mock_lm_client.process_subscription_plan_renewal.assert_not_called()
-        self.mock_receipt_email.delay.assert_not_called()
-        self.mock_renewal_email.delay.assert_not_called()
+        self._assert_no_renewal_emails()
 
         StripeEventHandler.dispatch(self._renewal_invoice_event())
 
@@ -642,8 +652,7 @@ class TestAnnualRenewal(TestCase):
         renewal = SelfServiceSubscriptionRenewal.objects.get(stripe_invoice_id=RENEWAL_INVOICE_ID)
         self.assertEqual(renewal.subscription_plan_renewal_id, 777)
         self.assertIsNotNone(renewal.processed_at)
-        self.mock_receipt_email.delay.assert_called_once()
-        self.mock_renewal_email.delay.assert_called_once()
+        self._assert_renewal_receipt_queued()
 
     @ddt.data(
         {'failing_step': 'enterprise_access.apps.customer_billing.models.SelfServiceSubscriptionRenewal'
@@ -675,8 +684,7 @@ class TestAnnualRenewal(TestCase):
         self.assertEqual(renewal.renewed_subscription_plan_uuid, self.year_two_plan_uuid)
         self.checkout_intent.refresh_from_db()
         self.assertFalse(self.checkout_intent.in_renewal_grace_period)
-        self.assertEqual(self.mock_receipt_email.delay.call_count, expected_emails)
-        self.assertEqual(self.mock_renewal_email.delay.call_count, expected_emails)
+        self._assert_renewal_receipt_queued(times=expected_emails)
 
     def test_payment_failed_for_unknown_checkout_intent_is_logged(self):
         """A failed invoice whose checkout intent can't be found is logged and ignored."""
@@ -902,6 +910,7 @@ class TestAnnualRenewal(TestCase):
         self.assertFalse(SelfServiceSubscriptionRenewal.objects.filter(stripe_invoice_id=RENEWAL_INVOICE_ID).exists())
         self.mock_receipt_email.delay.assert_called_once()
         self.mock_renewal_email.delay.assert_called_once()
+        self.mock_renewal_receipt.delay.assert_not_called()
         self.assertEqual(len(logs.output), 1)
         self.assertIn('ssp_paid_renewal switch is off', logs.output[0])
         self.assertIn(str(self.checkout_intent.uuid), logs.output[0])

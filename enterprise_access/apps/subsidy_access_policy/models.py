@@ -36,6 +36,7 @@ from enterprise_access.apps.subsidy_request.constants import (
     SubsidyRequestStates
 )
 from enterprise_access.apps.subsidy_request.models import (
+    LearnerCreditRequest,
     LearnerCreditRequestActions,
     SubsidyRequestCustomerConfiguration
 )
@@ -49,6 +50,9 @@ from enterprise_access.utils import format_traceback, is_none, is_not_none, loca
 
 from ..content_assignments.models import AssignmentConfiguration
 from .constants import (
+    APPROVAL_METADATA_KEYS,
+    APPROVED_BY_METADATA_KEY,
+    APPROVED_ON_METADATA_KEY,
     ASSIGNED_CREDIT_POLICY_TYPE_PRIORITY,
     CREDIT_POLICY_TYPE_PRIORITY,
     FORCE_ENROLLMENT_KEYWORD,
@@ -217,6 +221,15 @@ class SubsidyAccessPolicy(TimeStampedModel):
         help_text=(
             "The date and time when this policy is considered retired."
         )
+    )
+    is_multi_plan_eligible = models.BooleanField(
+        default=False,
+        # Keeps the column's database default, so pods still on the old code can insert rows during a deploy.
+        db_default=False,
+        help_text=(
+            "Set to TRUE to let this budget fund part of an enrollment that one budget can't pay alone "
+            "(multi-plan funding). Only used while multi-plan funding is on for the customer."
+        ),
     )
     learner_credit_request_config = models.OneToOneField(
         'subsidy_request.LearnerCreditRequestConfiguration',
@@ -528,12 +541,11 @@ class SubsidyAccessPolicy(TimeStampedModel):
 
         By default an ``HTTPError`` is swallowed and ``{}`` returned. Pass ``raise_on_error=True`` to get a
         ``SubsidyAPIHTTPError`` instead, for callers that must tell a failed lookup from an inactive subsidy.
+
+        The record is cached for the rest of the request, and a cached record is returned even with
+        ``raise_on_error=True``. Call ``clear_cached_subsidy_record()`` first to fetch a fresh one.
         """
-        cache_key = versioned_cache_key(
-            'get_subsidy_record',
-            self.enterprise_customer_uuid,
-            self.subsidy_uuid,
-        )
+        cache_key = self._subsidy_record_cache_key()
         cached_response = request_cache(namespace=REQUEST_CACHE_NAMESPACE).get_cached_response(cache_key)
         # A cached ``{}`` is an earlier failed lookup, so retry it when the caller wants failures raised.
         if cached_response.is_found and (cached_response.value or not raise_on_error):
@@ -550,6 +562,26 @@ class SubsidyAccessPolicy(TimeStampedModel):
         request_cache(namespace=REQUEST_CACHE_NAMESPACE).set(cache_key, result)
 
         return result
+
+    def _subsidy_record_cache_key(self):
+        """
+        The request cache key of this policy's subsidy record. Shared by every policy of the same subsidy.
+        """
+        return versioned_cache_key(
+            'get_subsidy_record',
+            self.enterprise_customer_uuid,
+            self.subsidy_uuid,
+        )
+
+    def clear_cached_subsidy_record(self):
+        """
+        Forget the subsidy record cached by ``subsidy_record()``, so its next call fetches the record again.
+
+        The cache is keyed by the enterprise and the subsidy, so this also clears it for every other
+        policy of the same subsidy. The TieredCache copy read by ``subsidy_record_from_tiered_cache()``
+        is not cleared.
+        """
+        request_cache(namespace=REQUEST_CACHE_NAMESPACE).delete(self._subsidy_record_cache_key())
 
     def subsidy_record_from_tiered_cache(self, *cache_key_args):
         """
@@ -1798,6 +1830,28 @@ class AssignedLearnerCreditAccessPolicy(AssignedCreditPolicyMixin, SubsidyAccess
         ]
         return len(unacknowledged_assignments_uuids) > 0
 
+    @staticmethod
+    def _metadata_with_approval(assignment, metadata):
+        """
+        Returns the redemption ``metadata`` with ``approved_by`` (the reviewer's email) and ``approved_on`` added, if
+        ``assignment`` came from an approved learner credit request.
+
+        Those keys only ever come from the approval record, so any ``approved_by`` or ``approved_on`` already in
+        ``metadata`` is dropped (the redeem API drops a learner's too, for every policy type). Returns ``metadata``
+        itself when nothing changes.
+        """
+        if metadata is not None and not isinstance(metadata, dict):
+            return metadata  # Not ours to fix: enterprise-subsidy rejects it.
+        cleaned = {key: value for key, value in (metadata or {}).items() if key not in APPROVAL_METADATA_KEYS}
+        credit_request = LearnerCreditRequest.objects.select_related('reviewer').filter(
+            assignment=assignment,
+            state__in=[SubsidyRequestStates.APPROVED, SubsidyRequestStates.ACCEPTED],
+        ).first()
+        if credit_request and credit_request.reviewer and credit_request.reviewed_at:
+            cleaned[APPROVED_BY_METADATA_KEY] = credit_request.reviewer.email
+            cleaned[APPROVED_ON_METADATA_KEY] = credit_request.reviewed_at.isoformat()
+        return metadata if cleaned == (metadata or {}) else cleaned
+
     def redeem(
         self, lms_user_id, content_key, all_transactions, metadata=None,
         actor_lms_user_id=None, actor_type=None, source=None, **kwargs,
@@ -1841,7 +1895,7 @@ class AssignedLearnerCreditAccessPolicy(AssignedCreditPolicyMixin, SubsidyAccess
                 lms_user_id,
                 content_key,
                 all_transactions,
-                metadata=metadata,
+                metadata=self._metadata_with_approval(found_assignment, metadata),
                 requested_price_cents=requested_price_cents,
             )
         except SubsidyAPIHTTPError as exc:

@@ -10,6 +10,8 @@ from uuid import uuid4
 import ddt
 from django.conf import settings
 from django.test import override_settings
+from edx_django_utils.cache import RequestCache
+from edx_toggles.toggles.testutils import override_waffle_switch
 from requests.exceptions import HTTPError
 from rest_framework import status
 from rest_framework.reverse import reverse
@@ -75,6 +77,7 @@ from enterprise_access.apps.subsidy_request.utils import (
     get_error_reason_choice,
     get_user_message_choice
 )
+from enterprise_access.toggles import MULTI_PLAN_FUNDING
 from test_utils import APITestWithMocks
 
 from .utils import BaseEnterpriseAccessTestCase
@@ -1279,7 +1282,8 @@ class TestSubsidyRequestCustomerConfigurationViewSet(APITestWithMocks):
         payload = {
             'enterprise_customer_uuid': self.enterprise_customer_uuid_1,
             'subsidy_requests_enabled': True,
-            'subsidy_type': SubsidyTypeChoices.COUPON
+            'subsidy_type': SubsidyTypeChoices.COUPON,
+            'enable_multi_plan_funding': True,
         }
         response = self.client.post(CUSTOMER_CONFIGURATIONS_LIST_ENDPOINT, payload)
         assert response.status_code == status.HTTP_201_CREATED
@@ -1289,6 +1293,7 @@ class TestSubsidyRequestCustomerConfigurationViewSet(APITestWithMocks):
         )
         assert customer_configuration.subsidy_requests_enabled
         assert customer_configuration.subsidy_type == SubsidyTypeChoices.COUPON
+        assert not customer_configuration.enable_multi_plan_funding
 
         self.mock_analytics.assert_called_with(
             user_id=self.user.lms_user_id,
@@ -1362,6 +1367,36 @@ class TestSubsidyRequestCustomerConfigurationViewSet(APITestWithMocks):
         response = self.client.patch(f'{CUSTOMER_CONFIGURATIONS_LIST_ENDPOINT}{self.enterprise_customer_uuid_1}/', {})
         assert response.status_code == status.HTTP_403_FORBIDDEN
 
+    @ddt.data(
+        # both on → True
+        {'switch_on': True, 'field_on': True, 'expected': True},
+        # switch on, field off → False
+        {'switch_on': True, 'field_on': False, 'expected': False},
+        # switch off, field on → False (global kill switch hides the UI)
+        {'switch_on': False, 'field_on': True, 'expected': False},
+    )
+    @ddt.unpack
+    def test_retrieve_includes_enable_multi_plan_funding(self, switch_on, field_on, expected):
+        """
+        The API returns ``enable_multi_plan_funding`` as the computed result of both the global switch and the
+        per-customer setting, so turning off the switch hides the UI for every customer.
+        """
+        self.addCleanup(RequestCache.clear_all_namespaces)
+        self.set_jwt_cookie(roles_and_contexts=[
+            {
+                'system_wide_role': SYSTEM_ENTERPRISE_ADMIN_ROLE,
+                'context': self.enterprise_customer_uuid_1
+            },
+        ])
+        self.customer_configuration_1.enable_multi_plan_funding = field_on
+        self.customer_configuration_1.save()
+
+        with override_waffle_switch(MULTI_PLAN_FUNDING, switch_on):
+            response = self.client.get(f'{CUSTOMER_CONFIGURATIONS_LIST_ENDPOINT}{self.enterprise_customer_uuid_1}/')
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()['enable_multi_plan_funding'] is expected
+
     def test_partial_update_happy_path(self):
         """
         Test that a customer configuration can be patched.
@@ -1386,6 +1421,7 @@ class TestSubsidyRequestCustomerConfigurationViewSet(APITestWithMocks):
             'subsidy_requests_enabled': True,
             'subsidy_type': SubsidyTypeChoices.COUPON,
             'send_notification': False,
+            'enable_multi_plan_funding': True,
         }
         response = self.client.patch(
             f'{CUSTOMER_CONFIGURATIONS_LIST_ENDPOINT}{self.enterprise_customer_uuid_1}/',
@@ -1399,6 +1435,7 @@ class TestSubsidyRequestCustomerConfigurationViewSet(APITestWithMocks):
 
         assert customer_config.subsidy_requests_enabled
         assert customer_config.subsidy_type == SubsidyTypeChoices.COUPON
+        assert not customer_config.enable_multi_plan_funding
 
         self.mock_analytics.assert_called_with(
             user_id=self.user.lms_user_id,
