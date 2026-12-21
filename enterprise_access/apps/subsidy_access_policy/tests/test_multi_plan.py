@@ -12,17 +12,21 @@ import ddt
 import requests
 from django.test import SimpleTestCase, TestCase
 
+from enterprise_access.apps.subsidy_access_policy import multi_plan
 from enterprise_access.apps.subsidy_access_policy.constants import (
     REASON_CONTENT_NOT_IN_CATALOG,
+    REASON_LEARNER_MAX_SPEND_REACHED,
     REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY,
     REASON_POLICY_SPEND_LIMIT_REACHED,
     REASON_SUBSIDY_EXPIRED,
     MultiPlanFundingRejectReasons,
     MultiPlanFundingSkipReasons
 )
+from enterprise_access.apps.subsidy_access_policy.exceptions import SubsidyAPIHTTPError
 from enterprise_access.apps.subsidy_access_policy.models import REQUEST_CACHE_NAMESPACE
 from enterprise_access.apps.subsidy_access_policy.multi_plan import (
     NoSplitNeeded,
+    PlannedLeg,
     PlannerBudget,
     SplitPlan,
     SplitRejected,
@@ -41,6 +45,7 @@ from enterprise_access.cache_utils import request_cache
 
 NO_SECONDARY = SplitRejected(MultiPlanFundingRejectReasons.NO_ELIGIBLE_SECONDARY)
 INSUFFICIENT = SplitRejected(MultiPlanFundingRejectReasons.INSUFFICIENT_COMBINED_BALANCE)
+LEARNER_LIMIT = SplitRejected(MultiPlanFundingRejectReasons.LEARNER_SPEND_LIMIT)
 CREATED = datetime(2026, 1, 1, tzinfo=timezone.utc)
 SOONER, LATER = '2026-12-31T00:00:00Z', '2027-06-30T00:00:00Z'
 
@@ -223,6 +228,20 @@ class PlanSplitTests(SimpleTestCase):
 
         with self.assertRaisesRegex(ValueError, 'sum to the price'):
             SplitPlan(price_cents=50001, legs=plan.legs, candidates=plan.candidates)
+        with self.assertRaisesRegex(ValueError, 'exactly two legs'):
+            SplitPlan(price_cents=30000, legs=plan.legs[:1], candidates=plan.candidates)
+
+    @ddt.data(
+        {'quantity_cents': 0, 'error': ValueError},  # nothing to pay
+        {'quantity_cents': 30001, 'error': ValueError},  # a cent more than the budget's spend available
+        {'quantity_cents': 100.0, 'error': TypeError},  # a float
+        {'quantity_cents': True, 'error': TypeError},  # a bool, which is an int in Python
+    )
+    @ddt.unpack
+    def test_leg_must_be_int_cents_within_its_budget(self, quantity_cents, error):
+        """A leg pays at least a cent, and no more than its budget's spend available."""
+        with self.assertRaises(error):
+            PlannedLeg(budget(30000), quantity_cents)
 
     @ddt.data(
         {'price': 499.99, 'error': TypeError},  # dollars, as a float
@@ -243,6 +262,8 @@ class PlanSplitTests(SimpleTestCase):
         {'overrides': {'spend_available_cents': 0}, 'error': ValueError},  # nothing to pay with
         {'overrides': {'spend_available_cents': 100.0}, 'error': TypeError},  # not an int of cents
         {'overrides': {'subsidy_expiration': datetime(2027, 1, 1)}, 'error': ValueError},  # naive
+        {'overrides': {'created': datetime(2026, 1, 1)}, 'error': ValueError},  # naive: can't sort with an aware one
+        {'overrides': {'learner_remaining_cents': 100.0}, 'error': TypeError},  # not an int of cents
     )
     @ddt.unpack
     def test_candidate_must_be_valid(self, overrides, error):
@@ -262,7 +283,53 @@ class PlanSplitTests(SimpleTestCase):
             parse_subsidy_expiration(value)
 
 
+@ddt.ddt
+class LearnerLimitTests(SimpleTestCase):
+    """Step 6 (ENT-12436, KD-5, L4): each leg against its own budget's per-learner limit."""
+
+    @ddt.data(
+        # What the learner has left of each budget's limit (None: no limit). Price $500: legs $300 + $200.
+        {'primary_left': None, 'secondary_left': None, 'expected': 'plan'},  # no limits set
+        {'primary_left': 30000, 'secondary_left': 20000, 'expected': 'plan'},  # both legs fit, each exactly
+        {'primary_left': 29999, 'secondary_left': None, 'expected': LEARNER_LIMIT},  # leg 1 over by a cent
+        {'primary_left': None, 'secondary_left': 19999, 'expected': LEARNER_LIMIT},  # leg 2 over by a cent (PLAN-09)
+        {'primary_left': 0, 'secondary_left': 100000, 'expected': LEARNER_LIMIT},  # primary used up, or a 0 limit
+        {'primary_left': -5000, 'secondary_left': None, 'expected': LEARNER_LIMIT},  # limit lowered below the spend
+    )
+    @ddt.unpack
+    def test_each_leg_against_its_own_limit(self, primary_left, secondary_left, expected):
+        """AC1 and PLAN-09: both legs fit; leg 1 over; leg 2 over; no limit set."""
+        primary = budget(30000, SOONER, learner_remaining_cents=primary_left)
+        secondary = budget(40000, LATER, learner_remaining_cents=secondary_left)
+
+        result = plan_split([primary, secondary], 50000)
+
+        if expected == 'plan':
+            self.assertEqual(legs(result), [(primary, 30000), (secondary, 20000)])
+        else:
+            self.assertEqual(result, expected)
+
+    def test_limit_is_checked_after_the_balance(self):
+        """Step 5 comes first: a short secondary is insufficient_combined_balance even if a limit is also broken."""
+        result = plan_split([budget(30000, SOONER, learner_remaining_cents=0), budget(100)], 50000)
+
+        self.assertEqual(result, INSUFFICIENT)
+
+    def test_used_up_primary_with_two_other_budgets(self):
+        """
+        Open with Product, with OQ-7: the learner has used up the primary's allowance, and the next two budgets
+        could pay together. Today the whole split is rejected; if Product wants the next pair, it becomes b and c.
+        """
+        primary = budget(10000, SOONER, learner_remaining_cents=0)
+        b, c = budget(40000, '2027-03-31T00:00:00Z'), budget(40000, LATER)
+
+        result = plan_split([primary, b, c], 50000)
+
+        self.assertEqual(result, LEARNER_LIMIT)  # the next pair would be: legs(result) == [(b, 40000), (c, 10000)]
+
+
 CONTENT = {'content_key': 'course-v1:edx+subs987+2T2026', 'source': 'edX', 'content_price': 1200}
+LEARNER = 2012102004  # the QA seed's learnerNew
 
 
 @ddt.ddt
@@ -287,6 +354,7 @@ class FindCandidatesTests(MockPolicyDependenciesMixin, TestCase):
         self.mock_subsidy_client.list_subsidy_transactions.side_effect = lambda subsidy_access_policy_uuid, **_: {
             'aggregates': {'total_quantity': self.redeemed.get(subsidy_access_policy_uuid, 0)},
         }
+        self.mock_transactions_cache_for_learner.return_value = {'transactions': []}
         self.addCleanup(request_cache(namespace=REQUEST_CACHE_NAMESPACE).clear)
 
     def _retrieve_subsidy(self, subsidy_uuid):
@@ -295,7 +363,8 @@ class FindCandidatesTests(MockPolicyDependenciesMixin, TestCase):
         return self.records[subsidy_uuid]
 
     def spend_budget(self, subsidy_uuid, spend_limit=100_000, is_multi_plan_eligible=True, **kwargs):
-        """An opted-in budget like A and B."""
+        """An opted-in budget like A and B. No per-learner limit unless one is given."""
+        kwargs.setdefault('per_learner_spend_limit', None)
         return PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
             enterprise_customer_uuid=self.customer, subsidy_uuid=subsidy_uuid, spend_limit=spend_limit,
             is_multi_plan_eligible=is_multi_plan_eligible, **kwargs,
@@ -303,10 +372,11 @@ class FindCandidatesTests(MockPolicyDependenciesMixin, TestCase):
 
     def calls(self):
         return (self.mock_subsidy_client.retrieve_subsidy.call_count,
-                self.mock_subsidy_client.list_subsidy_transactions.call_count)
+                self.mock_subsidy_client.list_subsidy_transactions.call_count,
+                self.mock_transactions_cache_for_learner.call_count)
 
     def find(self, *evaluated, content=None):
-        return find_candidates(evaluated, content or CONTENT)
+        return find_candidates(evaluated, content or CONTENT, LEARNER)
 
     def test_budgets_a_and_b(self):
         """The seed's two eligible budgets are candidates, in the order given, as the planner sees them."""
@@ -323,6 +393,7 @@ class FindCandidatesTests(MockPolicyDependenciesMixin, TestCase):
             PlannerBudget(policy_uuid=budget_b.uuid, subsidy_uuid=self.s2, spend_available_cents=35000,
                           subsidy_expiration=datetime(2027, 6, 30, tzinfo=timezone.utc), created=budget_b.created),
         ])
+        self.assertEqual(self.mock_transactions_cache_for_learner.call_count, 0)  # no per-learner limits
 
     def test_only_eligible_budgets_the_learner_can_use(self):
         """
@@ -356,8 +427,8 @@ class FindCandidatesTests(MockPolicyDependenciesMixin, TestCase):
         """Exec Ed (source 2u) is never split in V1, and nothing is fetched to find that out."""
         evaluated = [(self.spend_budget(s), REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY) for s in (self.s1, self.s2)]
 
-        self.assertEqual(find_candidates(evaluated, content), [])
-        self.assertEqual(self.calls(), (0, 0))
+        self.assertEqual(find_candidates(evaluated, content, LEARNER), [])
+        self.assertEqual(self.calls(), (0, 0, 0))
 
     @ddt.data(
         {'spend_limit': 40000, 'redeemed': -40000, 'balance': 30000, 'unreadable': False},  # spend limit used up
@@ -425,7 +496,60 @@ class FindCandidatesTests(MockPolicyDependenciesMixin, TestCase):
         )
 
         self.assertEqual(len(candidates), 3)
-        self.assertEqual(self.calls(), (before[0], before[1] + 1))
+        self.assertEqual(self.calls(), (before[0], before[1] + 1, before[2]))
         self.mock_subsidy_client.list_subsidy_transactions.assert_called_with(
             subsidy_uuid=self.s1, subsidy_access_policy_uuid=balance_failed.uuid,
         )
+
+    @ddt.data(
+        # A limit: what is left is the limit minus the learner's net spend.
+        {'limit': 50000, 'expected_remaining': 38000},
+        # A limit of 0 is a limit, not "no limit": no leg can fit it.
+        {'limit': 0, 'expected_remaining': -12000},
+    )
+    @ddt.unpack
+    def test_learner_spend_net_of_refunds(self, limit, expected_remaining):
+        """ENT-12436: the candidate carries what the learner has left of its limit, refunds netted out."""
+        policy = self.spend_budget(self.s1, per_learner_spend_limit=limit)
+        self.mock_transactions_cache_for_learner.return_value = {'transactions': [
+            {'subsidy_access_policy_uuid': str(policy.uuid), 'quantity': -12000, 'reversal': None},
+            {'subsidy_access_policy_uuid': str(policy.uuid), 'quantity': -9000,
+             'reversal': {'state': 'committed', 'quantity': 9000}},
+            {'subsidy_access_policy_uuid': str(uuid4()), 'quantity': -7000, 'reversal': None},  # another budget
+        ]}
+
+        (candidate,) = self.find((policy, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY))
+
+        self.assertEqual(candidate.learner_remaining_cents, expected_remaining)
+        self.mock_transactions_cache_for_learner.assert_called_once_with(self.s1, LEARNER)
+
+    def test_learner_over_the_limit_is_never_a_candidate(self):
+        """ENT-12436 AC2: running out of per-learner allowance never triggers a split."""
+        self.assertEqual(self.find((self.spend_budget(self.s1), REASON_LEARNER_MAX_SPEND_REACHED)), [])
+
+    @ddt.data(
+        {'error': SubsidyAPIHTTPError('subsidy unreachable')},  # an HTTP error on the first page
+        {'error': requests.exceptions.Timeout('Read timed out')},  # a timeout
+        {'error': requests.exceptions.JSONDecodeError('bad', '', 0)},  # a later page's error page, not JSON
+        {'error': KeyError('results')},  # a later page's JSON error body
+    )
+    @ddt.unpack
+    def test_failed_learner_transactions_skip_the_budget(self, error):
+        """Its own skip label. A later page isn't checked for an error status, so it fails as bad JSON or a KeyError."""
+        self.mock_transactions_cache_for_learner.side_effect = error
+        policy = self.spend_budget(self.s1, per_learner_spend_limit=1)
+
+        with self.assertLogs(multi_plan.logger) as logs:
+            self.assertEqual(self.find((policy, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY)), [])
+        self.assertIn(f"'{policy.uuid}': 'learner spend unavailable'", logs.output[-1])
+
+    def test_learner_spend_above_zero_skips_the_budget(self):
+        """Bad data: net learner spend is never above 0. That budget is skipped, and the request doesn't fail."""
+        policy = self.spend_budget(self.s1, per_learner_spend_limit=50000)
+        self.mock_transactions_cache_for_learner.return_value = {'transactions': [
+            {'subsidy_access_policy_uuid': str(policy.uuid), 'quantity': 500, 'reversal': None},
+        ]}
+
+        with self.assertLogs(multi_plan.logger) as logs:
+            self.assertEqual(self.find((policy, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY)), [])
+        self.assertIn(f"'{policy.uuid}': 'learner spend 500 above 0'", logs.output[-1])
