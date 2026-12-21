@@ -120,6 +120,7 @@ def create_idempotency_key_for_transaction(subsidy_uuid, **metadata):
     return f'{LEDGERED_SUBSIDY_IDEMPOTENCY_KEY_PREFIX}-{subsidy_uuid}-{hashed_metadata}'
 
 
+# The multi-plan planner's draw order (multi_plan.draw_order_key()) differs on purpose: if you change one, check both.
 def sort_subsidy_access_policies_for_redemption(queryset):
     """
     Sorts the query set during can-redeem by the following parameters
