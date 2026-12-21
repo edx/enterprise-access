@@ -1,5 +1,5 @@
 """
-The multi-plan split planner (tech spec KD-10, KD-11).
+The multi-plan split planner (tech spec KD-5, KD-10, KD-11).
 
 When no single budget can pay for an enrollment, the planner decides whether two of the customer's budgets can pay
 for it together, which two, and how much each pays. Nothing calls it yet: can-redeem (ENT-12437) and redeem
@@ -53,6 +53,9 @@ class PlannerBudget:
     """
     A candidate budget: what the planner needs to know about it. ``subsidy_expiration`` is aware, or None if the
     subsidy never expires.
+
+    ``learner_remaining_cents`` is what this learner has left of the budget's per-learner spend limit: the limit
+    minus their spend from it, net of refunds (below 0 if the limit was lowered). None when there is no limit.
     """
 
     policy_uuid: UUID
@@ -60,17 +63,27 @@ class PlannerBudget:
     subsidy_expiration: datetime | None
     spend_available_cents: int
     created: datetime
+    learner_remaining_cents: int | None = None
 
     def __post_init__(self):
         require_cents(self.spend_available_cents, 'spend_available_cents', minimum=1)
+        if self.learner_remaining_cents is not None:
+            require_cents(self.learner_remaining_cents, 'learner_remaining_cents')
         if self.subsidy_expiration is not None and self.subsidy_expiration.tzinfo is None:
             raise ValueError('subsidy_expiration must be timezone-aware')
+        if self.created.tzinfo is None:  # it is in the sort key, and a naive and an aware datetime don't compare
+            raise ValueError('created must be timezone-aware')
 
 
 @dataclass(frozen=True)
 class PlannedLeg:
+    """What one budget pays: an int of cents, at least one and no more than its spend available."""
+
     budget: PlannerBudget
     quantity_cents: int
+
+    def __post_init__(self):
+        require_cents(self.quantity_cents, 'quantity_cents', minimum=1, maximum=self.budget.spend_available_cents)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -86,6 +99,8 @@ class SplitPlan:
     candidates: tuple[tuple[PlannerBudget, str | None], ...]
 
     def __post_init__(self):
+        if len(self.legs) != 2:
+            raise ValueError('A split has exactly two legs')
         if sum(leg.quantity_cents for leg in self.legs) != self.price_cents:
             raise ValueError('The legs must sum to the price')
 
@@ -149,6 +164,7 @@ def draw_order_key(budget: PlannerBudget) -> tuple:
 
 def find_candidates(
     evaluated_policies: Iterable[tuple['SubsidyAccessPolicy', str | None]], content_metadata: dict | None,
+    lms_user_id: int,
 ) -> list[PlannerBudget]:
     """
     Step 1: the budgets that may pay part of this enrollment, as ``PlannerBudget``, in the order given.
@@ -161,10 +177,10 @@ def find_candidates(
     qualifying); its subsidy record was fetched, is in ``usd_cents`` and has a readable
     expiration; and both its subsidy balance and its ``spend_available`` are above 0.
 
-    The first checks are local. The rest read the request-cached subsidy record, which can-redeem has already
-    fetched, and the budget's aggregates for ``spend_available``. Those are not cached for a budget with a
-    ``spend_limit`` that failed on ``not_enough_value_in_subsidy``, so that costs one call. A budget whose data
-    can't be fetched is skipped, so a split never fails a request that would succeed without one.
+    The first checks are local. The rest read the request-cached subsidy record and learner transactions, which
+    can-redeem has already fetched, and the budget's aggregates for ``spend_available``. Those are not cached for a
+    budget with a ``spend_limit`` that failed on ``not_enough_value_in_subsidy``, so that costs one call. A budget
+    whose data can't be fetched is skipped, so a split never fails a request that would succeed without one.
     """
     content_metadata = content_metadata or {}  # None can't rule out Exec Ed, so it gets no split either
     if not content_metadata or content_metadata.get('source') == ProductSources.TWOU.value:
@@ -174,7 +190,7 @@ def find_candidates(
     for policy, reason in evaluated_policies:
         skip_rule, budget = _local_skip_rule(policy, reason), None
         if not skip_rule:
-            skip_rule, budget = _remote_checks(policy)
+            skip_rule, budget = _remote_checks(policy, lms_user_id)
         if skip_rule:
             skipped[str(policy.uuid)] = skip_rule
         else:
@@ -196,16 +212,18 @@ def _local_skip_rule(policy: 'SubsidyAccessPolicy', reason: str | None) -> str |
     return None
 
 
-def _remote_checks(policy: 'SubsidyAccessPolicy') -> tuple[str | None, PlannerBudget | None]:
+def _remote_checks(policy: 'SubsidyAccessPolicy', lms_user_id: int) -> tuple[str | None, PlannerBudget | None]:
     """``(why policy fails a rule on remote data, None)``, or ``(None, its PlannerBudget)``."""
     try:
-        return _check_remote_data(policy)
+        return _check_remote_data(policy, lms_user_id)
     except LOOKUP_ERRORS as exc:
         logger.warning('[MultiPlanPlanner] Skipping policy %s: %r', policy.uuid, exc)
         return f'lookup failed ({type(exc).__name__})', None
 
 
-def _check_remote_data(policy: 'SubsidyAccessPolicy') -> tuple[str | None, PlannerBudget | None]:
+def _check_remote_data(
+    policy: 'SubsidyAccessPolicy', lms_user_id: int,
+) -> tuple[str | None, PlannerBudget | None]:
     """``_remote_checks()``, but a failed lookup raises."""
     record = policy.subsidy_record()
     if not record:
@@ -221,9 +239,20 @@ def _check_remote_data(policy: 'SubsidyAccessPolicy') -> tuple[str | None, Plann
     spend_available = policy.spend_available
     if spend_available <= 0:
         return 'no spend available', None
+    learner_remaining = None
+    if policy.per_learner_spend_limit is not None:
+        try:
+            learner_spent = policy.transactions_for_learner(lms_user_id)['aggregates'].get('total_quantity') or 0
+        except (*LOOKUP_ERRORS, KeyError) as exc:  # KeyError: a later page's error body, whose status isn't checked
+            logger.warning('[MultiPlanPlanner] Skipping policy %s: learner transactions: %r', policy.uuid, exc)
+            return 'learner spend unavailable', None
+        if learner_spent > 0:  # net spend is never above 0, so the data is wrong
+            return f'learner spend {learner_spent} above 0', None
+        # remaining_balance_per_user()'s sum, without its bare Exception for the bad data skipped above
+        learner_remaining = policy.per_learner_spend_limit + learner_spent
     return None, PlannerBudget(
         policy_uuid=policy.uuid, subsidy_uuid=policy.subsidy_uuid, subsidy_expiration=expiration,
-        spend_available_cents=spend_available, created=policy.created,
+        spend_available_cents=spend_available, created=policy.created, learner_remaining_cents=learner_remaining,
     )
 
 
@@ -237,15 +266,18 @@ def plan_split(candidates: Iterable[PlannerBudget], price_cents: int) -> SplitPl
     4. Leg 1 = the primary's whole spend available. If that covers the price: ``NoSplitNeeded``.
     5. Leg 2 = the rest. If the secondary can't cover it: ``SplitRejected(insufficient_combined_balance)``. Never a
        third budget (REQ-011, REQ-012).
-    6. Per-learner limits (KD-5, L4): not checked yet (ENT-12436).
+    6. Each leg must fit what the learner has left of its own budget's per-learner limit (KD-5, L4), else
+       ``SplitRejected(learner_spend_limit)``.
     7. ``SplitPlan`` with the two legs in draw order.
 
     ``price_cents`` must be a non-negative int: a float or Decimal raises TypeError rather than being rounded.
     """
     require_cents(price_cents, 'price_cents', minimum=0)
     in_draw_order = sorted(candidates, key=draw_order_key)
-    primary = in_draw_order[0] if in_draw_order else None
-    secondary = primary and next((b for b in in_draw_order if b.subsidy_uuid != primary.subsidy_uuid), None)
+    if not in_draw_order:
+        return SplitRejected(MultiPlanFundingRejectReasons.NO_ELIGIBLE_SECONDARY)
+    primary = in_draw_order[0]
+    secondary = next((b for b in in_draw_order if b.subsidy_uuid != primary.subsidy_uuid), None)
     if secondary is None:
         return SplitRejected(MultiPlanFundingRejectReasons.NO_ELIGIBLE_SECONDARY)
 
@@ -256,6 +288,10 @@ def plan_split(candidates: Iterable[PlannerBudget], price_cents: int) -> SplitPl
     if secondary.spend_available_cents < leg_2:
         return SplitRejected(MultiPlanFundingRejectReasons.INSUFFICIENT_COMBINED_BALANCE)
     legs = (PlannedLeg(primary, leg_1), PlannedLeg(secondary, leg_2))
+    for leg in legs:
+        remaining = leg.budget.learner_remaining_cents
+        if remaining is not None and leg.quantity_cents > remaining:
+            return SplitRejected(MultiPlanFundingRejectReasons.LEARNER_SPEND_LIMIT)
 
     # Passed over before the secondary was found: on the primary's subsidy. After it: not needed.
     skip_reasons, skip_reason = [], MultiPlanFundingSkipReasons.SAME_SUBSIDY_AS_PRIMARY
