@@ -70,6 +70,12 @@ BRAZE_ENTERPRISE_SSP_PAID_SUBSCRIPTION_REINSTATED_CAMPAIGN = 'test-paid-subscrip
 BRAZE_ENTERPRISE_PROVISION_TRIAL_END_SUBSCRIPTION_ENDED_CAMPAIGN = 'test-trial-ended-cancellation-campaign'
 BRAZE_ENTERPRISE_PROVISION_SUBSCRIPTION_ENDED_AND_CANCELLED_CAMPAIGN = 'test-subscription-ended-cancelled-campaign'
 BRAZE_ENTERPRISE_PROVISION_SUBSCRIPTION_RENEWAL_NOTICE_CAMPAIGN = 'test-subscription-renewal-notice-campaign'
+BRAZE_SSP_RENEWAL_REMINDER_40_DAY_CAMPAIGN_UUID = 'test-renewal-reminder-40-day-campaign'
+BRAZE_SSP_RENEWAL_REMINDER_72_HOUR_CAMPAIGN_UUID = 'test-renewal-reminder-72-hour-campaign'
+BRAZE_SSP_RENEWAL_CANCELLATION_CONFIRMATION_CAMPAIGN_UUID = 'test-renewal-cancellation-confirmation-campaign'
+BRAZE_SSP_RENEWAL_FAILED_PAYMENT_CAMPAIGN_UUID = 'test-renewal-failed-payment-campaign'
+BRAZE_SSP_RENEWAL_RECEIPT_CAMPAIGN_UUID = 'test-renewal-receipt-campaign'
+BRAZE_SSP_RENEWAL_REINSTATEMENT_CAMPAIGN_UUID = 'test-renewal-reinstatement-campaign'
 
 # ============================================================
 # SSP Essentials Braze Campaign Settings (Test)

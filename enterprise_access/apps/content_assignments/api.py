@@ -64,7 +64,7 @@ ASSIGNMENT_REALLOCATION_FIELDS = [
     'lms_user_id', 'learner_email', 'allocation_batch_id',
     'content_quantity', 'state', 'preferred_course_run_key',
     'allocated_at', 'cancelled_at', 'expired_at', 'errored_at',
-    'parent_content_key', 'is_assigned_course_run',
+    'parent_content_key', 'is_assigned_course_run', 'suppress_email',
 ]
 
 
@@ -162,6 +162,7 @@ def _process_existing_assignments(
     preferred_course_run_key,
     parent_content_key,
     is_assigned_course_run,
+    suppress_email=False,
 ):
     """Classify and mutate existing assignments in-memory; returns (needs_update, reallocated, emails_seen)."""
     needs_update = set()
@@ -204,6 +205,11 @@ def _process_existing_assignments(
             if assignment.is_assigned_course_run != is_assigned_course_run:
                 assignment.is_assigned_course_run = is_assigned_course_run
                 needs_update.add(assignment)
+
+        if assignment in needs_update:
+            # Every updated assignment is emailed again unless suppress_email is set: store that choice
+            # so reminders follow it.
+            assignment.suppress_email = suppress_email
 
         emails_seen.add(assignment.learner_email.lower())
 
@@ -460,6 +466,8 @@ def allocate_assignments(
         If present, it's assumed to be *all* lms user ids for the provided emails, and that no duplicate
         user emails are provided.
       - ``admin_lms_user_id``: ID of the admin LMS user who initiated the Learner Credit assignment.
+      - ``suppress_email``: Don't send the new-assignment email for created or updated assignments. The choice is
+        stored on each of them (``LearnerContentAssignment.suppress_email``), so reminders aren't sent either.
 
     Returns: A dictionary of updated, created, and unchanged assignment records. e.g.
       ```
@@ -527,6 +535,7 @@ def allocate_assignments(
             preferred_course_run_key,
             parent_content_key,
             is_assigned_course_run,
+            suppress_email=suppress_email,
         )
     )
 
@@ -553,6 +562,7 @@ def allocate_assignments(
             allocation_batch_id,
             admin_lms_user_id,
             prefetch_actions=False,
+            suppress_email=suppress_email,
         )
 
         # 3) Write audit rows before any prefetch_related('actions') call.
@@ -673,6 +683,8 @@ def allocate_assignment_for_requests(
                 parent_content_key=metadata.get('parent_content_key'),
                 is_assigned_course_run=bool(metadata.get('parent_content_key')),
             )
+            # The admin didn't opt out of emailing the learner this time, so reminders apply again.
+            existing_assignment.suppress_email = False
             assignments_to_update.append(existing_assignment)
         else:
             # This request requires a brand new assignment.
@@ -990,6 +1002,7 @@ def _create_new_assignments(
     allocation_batch_id,
     admin_lms_user_id=None,
     prefetch_actions=True,
+    suppress_email=False,
 ):
     """
     Helper to bulk save new LearnerContentAssignment instances.
@@ -1025,6 +1038,7 @@ def _create_new_assignments(
             allocation_batch_id=allocation_batch_id,
             allocated_at=localized_utcnow(),
             admin_lms_user_id=admin_lms_user_id,
+            suppress_email=suppress_email,
         )
         assignments_to_create.append(assignment)
 
@@ -1174,6 +1188,11 @@ def remind_assignments(
     assignments which are in the allocated state. Reminded and already-reminded assignments are bundled in
     the response because this function is meant to be idempotent.
 
+    Allocated assignments with ``suppress_email`` set (the admin chose not to email the learner when assigning)
+    are skipped too: no reminder email is sent and the record is left untouched. They're returned under
+    ``email_suppressed``, not ``non_remindable``: a non-remindable assignment is an error the caller should
+    report, and skipping a suppressed one isn't.
+
 
     Args:
         assignments (list(LearnerContentAssignment)): One or more assignments to remind.
@@ -1183,10 +1202,11 @@ def remind_assignments(
         source: One of ``AssignmentSources``, describing where the reminder request originated.
 
     Returns:
-        A dict representing reminded and non-remindable assignments:
+        A dict representing reminded, email-suppressed and non-remindable assignments:
         {
             'reminded': <list of 0 or more reminded or already-reminded assignments>,
-            'non-remindable': <list of 0 or more non-remindable assignments>,
+            'email_suppressed': <list of 0 or more allocated assignments skipped because of suppress_email>,
+            'non_remindable': <list of 0 or more non-remindable assignments>,
         }
     """
     remindable_assignments = set(
@@ -1196,7 +1216,17 @@ def remind_assignments(
 
     non_remindable_assignments = set(assignments) - remindable_assignments
 
+    # The admin chose not to email these learners when assigning, so don't remind them by email either.
+    email_suppressed_assignments = {assignment for assignment in remindable_assignments if assignment.suppress_email}
+    remindable_assignments -= email_suppressed_assignments
+
     logger.info(f'Skipping {len(non_remindable_assignments)} non-remindable assignments.')
+    if email_suppressed_assignments:
+        logger.info(
+            'Skipping reminders for %s assignments allocated with suppress_email: %s',
+            len(email_suppressed_assignments),
+            [str(assignment.uuid) for assignment in email_suppressed_assignments],
+        )
     logger.info(f'Reminding {len(remindable_assignments)} assignments.')
 
     reminded_assignments = _update_and_refresh_assignments(remindable_assignments, ['state'])
@@ -1210,6 +1240,7 @@ def remind_assignments(
 
     return {
         'reminded': list(set(reminded_assignments)),
+        'email_suppressed': list(email_suppressed_assignments),
         'non_remindable': list(non_remindable_assignments),
     }
 

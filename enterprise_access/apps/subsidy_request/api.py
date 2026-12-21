@@ -29,7 +29,11 @@ from enterprise_access.apps.subsidy_request.constants import (
     LearnerCreditRequestActionErrorReasons,
     SubsidyRequestStates
 )
-from enterprise_access.apps.subsidy_request.models import LearnerCreditRequest, LearnerCreditRequestActions
+from enterprise_access.apps.subsidy_request.models import (
+    LearnerCreditRequest,
+    LearnerCreditRequestActions,
+    SubsidyRequestCustomerConfiguration
+)
 from enterprise_access.apps.subsidy_request.tasks import (
     send_learner_credit_bnr_cancel_notification_task,
     send_learner_credit_bnr_decline_notification_task,
@@ -41,9 +45,26 @@ from enterprise_access.apps.subsidy_request.utils import (
     get_error_reason_choice,
     get_user_message_choice
 )
+from enterprise_access.toggles import multi_plan_funding_enabled
 from enterprise_access.utils import format_traceback, localized_utcnow
 
 logger = logging.getLogger(__name__)
+
+
+def is_multi_plan_enabled(enterprise_customer_uuid):
+    """
+    Return whether multi-plan learner credit funding is on for an enterprise customer.
+
+    True only when the global ``enterprise_access.multi_plan_funding`` waffle switch is on and the customer's
+    ``SubsidyRequestCustomerConfiguration`` exists with ``enable_multi_plan_funding`` turned on. A customer with no
+    configuration row is off. The switch is checked first, so no query runs while it is off.
+    """
+    if not multi_plan_funding_enabled():
+        return False
+    return SubsidyRequestCustomerConfiguration.objects.filter(
+        enterprise_customer_uuid=enterprise_customer_uuid,
+        enable_multi_plan_funding=True,
+    ).exists()
 
 
 def approve_learner_credit_requests(

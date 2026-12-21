@@ -13,6 +13,8 @@ from django.core.cache import cache
 from django.test import RequestFactory, override_settings
 from django.urls import reverse
 from django.utils import timezone
+from edx_django_utils.cache import RequestCache
+from edx_toggles.toggles.testutils import override_waffle_switch
 from rest_framework import status
 
 from enterprise_access.apps.api.v1.views.customer_billing import BillingManagementViewSet, CheckoutIntentPermission
@@ -23,7 +25,7 @@ from enterprise_access.apps.core.constants import (
     SYSTEM_ENTERPRISE_OPERATOR_ROLE
 )
 from enterprise_access.apps.core.tests.factories import UserFactory
-from enterprise_access.apps.customer_billing.constants import CheckoutIntentState
+from enterprise_access.apps.customer_billing.constants import CheckoutIntentState, RenewalPaymentState
 from enterprise_access.apps.customer_billing.models import (
     CheckoutIntent,
     SspProduct,
@@ -35,6 +37,7 @@ from enterprise_access.apps.customer_billing.tests.utils import AttrDict
 from enterprise_access.apps.subsidy_access_policy.tests.factories import (
     PerLearnerSpendCapLearnerCreditAccessPolicyFactory
 )
+from enterprise_access.toggles import SSP_PAID_RENEWAL
 from test_utils import APITest
 
 SUBSIDY_CLIENT_PATH = 'enterprise_access.apps.subsidy_access_policy.models.get_versioned_subsidy_client'
@@ -2561,6 +2564,73 @@ class BillingManagementSubscriptionTests(BillingManagementBaseTest):
         # Yearly amount: 60000 * 10 = 600000
         self.assertEqual(sub['yearly_amount'], 600000)
         self.assertEqual(sub['license_count'], 10)
+
+    @ddt.data(
+        # (subscription status, days since the renewal date, grace flag, switch on, expected state)
+        ('past_due', 2, 'set', True, RenewalPaymentState.GRACE_PERIOD),
+        ('past_due', 8, 'set', True, None),  # grace period over, unpaid: unchanged {}
+        ('past_due', 2, 'set', False, None),  # switch off: unchanged {}
+        ('past_due', 2, 'never_set', True, None),  # not a renewal grace period, e.g. trial->paid: unchanged {}
+        ('active', 2, 'set', True, None),  # paid, but the renewal isn't processed yet
+        ('active', 2, 'cleared', True, RenewalPaymentState.RECOVERED),
+        ('active', 15, 'cleared', True, None),  # recovered more than a week after the grace period
+        ('active', 2, 'cleared_last_term', True, None),  # a previous term's grace period
+        ('active', 2, 'never_set', True, None),  # renewed on time
+    )
+    @ddt.unpack
+    def test_get_subscription_renewal_payment(
+        self, subscription_status, days_since_renewal, grace_flag, switch_on, expected_state,
+    ):
+        """
+        A failed renewal charge returns the past_due subscription with renewal_payment during its grace period, and
+        renewal_payment 'recovered' for a while once paid. Otherwise past_due still returns {}, and active a null
+        renewal_payment.
+        """
+        self.addCleanup(RequestCache.clear_all_namespaces)
+        renewal_date = timezone.now() - timedelta(days=days_since_renewal)
+        if grace_flag != 'never_set':
+            self.checkout_intent.in_renewal_grace_period = True
+            self.checkout_intent.save(update_fields=['in_renewal_grace_period'])
+        if grace_flag.startswith('cleared'):
+            self.checkout_intent.in_renewal_grace_period = False
+            self.checkout_intent.save(update_fields=['in_renewal_grace_period'])
+        if grace_flag == 'cleared_last_term':
+            self.checkout_intent.history.all().update(history_date=renewal_date - timedelta(days=365))
+        event_data = StripeEventData.objects.create(
+            event_id='evt_sub_renewal',
+            event_type='customer.subscription.updated',
+            checkout_intent=self.checkout_intent,
+            data={'data': {'object': {'default_payment_method': 'pm_renewal'}}},
+        )
+        StripeEventSummary.objects.create(
+            stripe_event_data=event_data,
+            event_id='evt_sub_renewal',
+            event_type='customer.subscription.updated',
+            checkout_intent=self.checkout_intent,
+            stripe_event_created_at=timezone.now(),
+            stripe_subscription_id='sub_renewal',
+            subscription_status=subscription_status,
+            subscription_period_start=renewal_date,
+            subscription_period_end=renewal_date + timedelta(days=365),
+        )
+
+        with override_waffle_switch(SSP_PAID_RENEWAL, switch_on):
+            response = self.client.get(
+                reverse('api:v1:billing-management-get-subscription'),
+                {'enterprise_customer_uuid': str(self.enterprise_uuid)},
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        if subscription_status == 'past_due' and not expected_state:
+            self.assertEqual(response.json(), {})
+            return
+        self.assertEqual(response.json()['status'], subscription_status)
+        self.assertEqual(response.json()['renewal_payment'], expected_state and {
+            'state': expected_state,
+            'renewal_date': int(renewal_date.timestamp()),
+            'grace_period_ends_at': int((renewal_date + timedelta(days=7)).timestamp()),
+            'payment_method_id': 'pm_renewal',
+        })
 
 
 @ddt.ddt

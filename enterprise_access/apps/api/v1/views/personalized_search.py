@@ -68,7 +68,7 @@ class TurnRequestSerializer(serializers.Serializer):  # pylint: disable=abstract
     debug = DebugOverridesSerializer(required=False, allow_null=True)
 
 
-def body_enterprise_uuid(request, *args, **kwargs):  # pylint: disable=unused-argument
+def body_enterprise_uuid(request, *args, **kwargs):
     """
     The enterprise the permission is checked against: the request body's, the same one the turn runs under.
     (Reading the query string first would let the two disagree.)
@@ -184,7 +184,7 @@ class PersonalizedSearchTurnView(APIView):
                 events.send(lms_user_id, events.SESSION_RESUMED, conversation_id=session['uuid'],
                             enterprise_customer_uuid=enterprise_customer_uuid, turn_index=session['turn_count'] + 1)
             parts = run_turn(ctx, wiring.steps(registry=registry, store=store))
-        except Exception:  # pylint: disable=broad-exception-caught
+        except Exception:
             release()  # don't leave the session locked for the lock window
             raise
 

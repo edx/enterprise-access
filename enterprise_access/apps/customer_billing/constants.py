@@ -1,6 +1,7 @@
 """
 Constants for customer_billing app.
 """
+from datetime import timedelta
 from enum import StrEnum
 
 CHECKOUT_SESSION_ERROR_CODES = {
@@ -235,6 +236,15 @@ BRAZE_DATE_FORMAT_2 = "%b %d, %Y"
 
 SUBSCRIPTION_ITEM_TYPE = "subscription_item_details"
 
+# Paid-to-paid renewal reminder email types, mapped to how long before the renewal date each is sent.
+RENEWAL_REMINDER_LEAD_TIMES = {
+    'renewal_reminder_40_day': timedelta(days=40),
+    'renewal_reminder_72_hour': timedelta(hours=72),
+}
+
+# How long a paid plan stays active past its end date while its annual renewal invoice is unpaid.
+ANNUAL_RENEWAL_GRACE_PERIOD = timedelta(days=7)
+
 
 class StripeSubscriptionStatus(StrEnum):
     """
@@ -247,6 +257,14 @@ class StripeSubscriptionStatus(StrEnum):
     CANCELED = 'canceled'
     UNPAID = 'unpaid'
     PAUSED = 'paused'
+
+
+class RenewalPaymentState(StrEnum):
+    """
+    State of a failed paid-to-paid renewal charge, for the admin portal's failed renewal payment banner.
+    """
+    GRACE_PERIOD = 'grace_period'
+    RECOVERED = 'recovered'
 
 
 # Per subscription docs above: "If subscription collection_method=charge_automatically,

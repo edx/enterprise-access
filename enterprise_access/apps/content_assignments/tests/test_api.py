@@ -1073,6 +1073,137 @@ class TestAssignmentAllocationAndCancellation(TestCase):
             source=AssignmentSources.API,
         )
 
+    @mock.patch('enterprise_access.apps.content_assignments.api.send_reminder_email_for_pending_assignment')
+    def test_remind_assignments_skips_email_suppressed_assignments(self, mock_reminder_task):
+        """
+        An admin who chose not to email the learner when assigning (``suppress_email``) shouldn't have
+        the reminder email sent either, including when the assignment is part of a bulk reminder.
+        The skipped assignment is reported separately and left untouched.
+        """
+        remindable_assignment = LearnerContentAssignmentFactory.create(
+            assignment_configuration=self.assignment_configuration,
+            learner_email='alice@foo.com',
+            state=LearnerContentAssignmentStateChoices.ALLOCATED,
+        )
+        suppressed_assignment = LearnerContentAssignmentFactory.create(
+            assignment_configuration=self.assignment_configuration,
+            learner_email='bob@foo.com',
+            state=LearnerContentAssignmentStateChoices.ALLOCATED,
+            suppress_email=True,
+        )
+        accepted_assignment = LearnerContentAssignmentFactory.create(
+            assignment_configuration=self.assignment_configuration,
+            learner_email='carol@foo.com',
+            state=LearnerContentAssignmentStateChoices.ACCEPTED,
+        )
+        suppressed_history_count = suppressed_assignment.history.count()
+
+        result = remind_assignments(
+            [remindable_assignment, suppressed_assignment, accepted_assignment],
+            actor_lms_user_id=42,
+            actor_type=AssignmentActorTypes.ADMIN,
+            source=AssignmentSources.API,
+        )
+
+        mock_reminder_task.delay.assert_called_once_with(
+            remindable_assignment.uuid,
+            actor_lms_user_id=42,
+            actor_type=AssignmentActorTypes.ADMIN,
+            source=AssignmentSources.API,
+        )
+        assert result['reminded'] == [remindable_assignment]
+        assert result['email_suppressed'] == [suppressed_assignment]
+        assert result['non_remindable'] == [accepted_assignment]
+        assert suppressed_assignment.history.count() == suppressed_history_count
+
+    @mock.patch('enterprise_access.apps.content_assignments.api.send_email_for_new_assignment')
+    @mock.patch('enterprise_access.apps.content_assignments.api.create_pending_enterprise_learner_for_assignment_task')
+    @mock.patch('enterprise_access.apps.content_assignments.api.get_and_cache_content_metadata')
+    @ddt.data(
+        # A new assignment stores the admin's choice.
+        {'existing_state': None, 'suppress_email': True, 'expected_suppress_email': True},
+        {'existing_state': None, 'suppress_email': False, 'expected_suppress_email': False},
+        # Re-allocating a cancelled assignment emails the learner again (or doesn't), so the new choice replaces
+        # the old one in both directions.
+        {
+            'existing_state': LearnerContentAssignmentStateChoices.CANCELLED,
+            'existing_suppress_email': True,
+            'suppress_email': False,
+            'expected_suppress_email': False,
+        },
+        {
+            'existing_state': LearnerContentAssignmentStateChoices.CANCELLED,
+            'existing_suppress_email': False,
+            'suppress_email': True,
+            'expected_suppress_email': True,
+        },
+        # An allocated assignment whose course run changed is updated and emailed again, so it takes the new choice.
+        {
+            'existing_state': LearnerContentAssignmentStateChoices.ALLOCATED,
+            'existing_run_is_stale': True,
+            'existing_suppress_email': False,
+            'suppress_email': True,
+            'expected_suppress_email': True,
+        },
+        # An allocated assignment that needs no change isn't emailed again, so it keeps the choice it was sent with.
+        {
+            'existing_state': LearnerContentAssignmentStateChoices.ALLOCATED,
+            'existing_suppress_email': True,
+            'suppress_email': False,
+            'expected_suppress_email': True,
+        },
+    )
+    @ddt.unpack
+    def test_allocate_assignments_stores_suppress_email(
+        self,
+        mock_get_and_cache_content_metadata,
+        mock_pending_learner_task,  # pylint: disable=unused-argument
+        mock_send_email,  # pylint: disable=unused-argument
+        existing_state,
+        suppress_email,
+        expected_suppress_email,
+        existing_suppress_email=False,
+        existing_run_is_stale=False,
+    ):
+        """
+        ``allocate_assignments()`` stores ``suppress_email`` on every assignment it creates or updates, so that
+        later reminders can honour it.
+        """
+        content_key = 'demoX'
+        course_run_key = 'course-v1:demoX+2T2026'
+        learner_email = 'alice@foo.com'
+        mock_get_and_cache_content_metadata.return_value = {
+            'content_title': 'edx: Demo 101',
+            'content_key': content_key,
+            'content_price': 100,
+            'course_run_key': course_run_key,
+        }
+        if existing_state:
+            LearnerContentAssignmentFactory.create(
+                assignment_configuration=self.assignment_configuration,
+                learner_email=learner_email,
+                lms_user_id=None,
+                content_key=content_key,
+                parent_content_key=None,
+                is_assigned_course_run=False,
+                preferred_course_run_key='course-v1:demoX+1T2026' if existing_run_is_stale else course_run_key,
+                content_quantity=-100,
+                state=existing_state,
+                suppress_email=existing_suppress_email,
+            )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            allocate_assignments(
+                self.assignment_configuration,
+                [learner_email],
+                content_key,
+                100,
+                suppress_email=suppress_email,
+            )
+
+        assignment = LearnerContentAssignment.objects.get(learner_email=learner_email)
+        assert assignment.suppress_email is expected_suppress_email
+
 
 @ddt.ddt
 @override_waffle_switch(ASSIGNMENT_COURSE_RUN_ENDED_EXPIRATION, True)
@@ -2345,6 +2476,53 @@ class AllocateAssignmentForRequestsTests(TestCase):
         self.assertEqual(action.source, AssignmentSources.BROWSE_REQUEST_APPROVE_ALL)
         self.assertEqual(action.metadata['correlation_id'], correlation_id)
         self.assertEqual(action.metadata['request_uuid'], str(request.uuid))
+
+    @mock.patch(
+        'enterprise_access.apps.api_client.enterprise_catalog_client.'
+        'EnterpriseCatalogApiClient.catalog_content_metadata'
+    )
+    def test_allocate_assignment_for_requests_clears_suppress_email(self, mock_catalog_content_metadata):
+        """
+        An assignment last allocated with the email suppressed, then re-allocated by approving the learner's
+        request, should be remindable again: the admin didn't opt out of emailing the learner this time.
+        """
+        mock_catalog_content_metadata.return_value = {
+            'results': [{
+                'key': self.course_id,
+                'title': 'Demo Course',
+                'course_run_key': 'course-v1:edX+DemoX+Demo_Course',
+                'parent_content_key': None,
+                'content_price': self.course_price,
+                'uuid': 'mock-uuid',
+                'content_type': 'courserun',
+            }]
+        }
+        LearnerContentAssignmentFactory(
+            assignment_configuration=self.assignment_config,
+            learner_email=self.user.email,
+            lms_user_id=self.user.lms_user_id,
+            content_key=self.course_id,
+            content_quantity=-500,
+            state=LearnerContentAssignmentStateChoices.CANCELLED,
+            suppress_email=True,
+        )
+        request = LearnerCreditRequestFactory(
+            learner_credit_request_config=self.learner_credit_config,
+            user=self.user,
+            course_id=self.course_id,
+            course_price=self.course_price,
+            assignment=None,
+            state=SubsidyRequestStates.REQUESTED,
+            enterprise_customer_uuid=self.enterprise_customer_uuid,
+        )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            result, _ = allocate_assignment_for_requests(self.assignment_config, [request])
+
+        assignment = result[request.uuid]
+        assignment.refresh_from_db()
+        self.assertEqual(assignment.state, LearnerContentAssignmentStateChoices.ALLOCATED)
+        self.assertFalse(assignment.suppress_email)
 
     @mock.patch(
         'enterprise_access.apps.api_client.enterprise_catalog_client.'
