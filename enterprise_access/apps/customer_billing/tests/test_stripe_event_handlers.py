@@ -14,6 +14,9 @@ import stripe
 from django.contrib.auth.models import AbstractUser
 from django.test import TestCase, override_settings
 from django.utils import timezone
+from edx_django_utils.cache import RequestCache
+from edx_toggles.toggles.testutils import override_waffle_switch
+from freezegun import freeze_time
 from kombu.utils.json import dumps as json_dumps
 from kombu.utils.json import loads as json_loads
 
@@ -52,8 +55,23 @@ from enterprise_access.apps.provisioning.models import (
     GetCreateTrialSubscriptionPlanStep
 )
 from enterprise_access.apps.provisioning.tests.factories import ProvisionNewCustomerWorkflowFactory
+from enterprise_access.toggles import SSP_PAID_RENEWAL
 
-SEGMENT_TASK = 'enterprise_access.apps.customer_billing.stripe_event_handlers.send_checkout_segment_event_task'
+HANDLERS_MODULE = 'enterprise_access.apps.customer_billing.stripe_event_handlers'
+SEGMENT_TASK = f'{HANDLERS_MODULE}.send_checkout_segment_event_task'
+
+# When the paid test subscription's trial ended (2026-01-01), i.e. when its first paid year started.
+TRIAL_END = 1767225600
+ONE_YEAR = 365 * 24 * 3600
+
+# Which emails a paid subscription's cancellation, reinstatement and failed payment get: the renewal campaigns only
+# in a renewed term (year 2 or later) with the ssp_paid_renewal switch on, otherwise the earlier ones.
+PAID_TERM_EMAIL_CASES = (
+    {'renewed': False, 'switch_on': True, 'renewal_email': False},
+    {'renewed': False, 'switch_on': False, 'renewal_email': False},
+    {'renewed': True, 'switch_on': True, 'renewal_email': True},
+    {'renewed': True, 'switch_on': False, 'renewal_email': False},
+)
 
 
 def _rand_numeric_string():
@@ -143,6 +161,9 @@ class TestStripeEventHandler(TestCase):
 
     def setUp(self):
         """Set up test data."""
+        # override_waffle_switch (as a method decorator or context manager) leaves its value in the
+        # request cache, which would leak into later tests.
+        self.addCleanup(RequestCache.clear_all_namespaces)
         self.user = UserFactory()
         self.checkout_intent = CheckoutIntent.create_intent(
             user=cast(Type[AbstractUser], self.user),
@@ -441,6 +462,18 @@ class TestStripeEventHandler(TestCase):
                 'lines': {'data': [{'parent': {'type': 'invoice_item_details'}}]},
             },
             'expected': False,
+        },
+        # Stripe lists pending invoice items (e.g. an adjustment) before the subscription lines
+        {
+            'name': 'adjustment_before_subscription_item',
+            'invoice': {
+                'object': 'invoice',
+                'lines': {'data': [
+                    {'parent': {'type': 'invoice_item_details'}},
+                    {'parent': {'type': SUBSCRIPTION_ITEM_TYPE}},
+                ]},
+            },
+            'expected': True,
         },
         # missing lines key
         {
@@ -1046,6 +1079,13 @@ class TestStripeEventHandler(TestCase):
 
         mock_paid_email_task.delay.assert_not_called()
 
+    @ddt.data(
+        # Before automated renewals: every renewal's plan is deactivated, including the paid plan in effect.
+        {'renewal_switch_on': False, 'expected_kwargs': {'include_processed': True}},
+        # With automated renewals, the paid plan in effect stays active through a failed renewal's grace period.
+        {'renewal_switch_on': True, 'expected_kwargs': {'include_processed': False}},
+    )
+    @ddt.unpack
     @mock.patch(
         "enterprise_access.apps.customer_billing.stripe_event_handlers.cancel_all_future_plans"
     )
@@ -1053,7 +1093,7 @@ class TestStripeEventHandler(TestCase):
         "enterprise_access.apps.customer_billing.stripe_event_handlers.send_billing_error_email_task"
     )
     def test_subscription_updated_past_due_cancels_future_plans(
-        self, mock_send_billing_error, mock_cancel,
+        self, mock_send_billing_error, mock_cancel, renewal_switch_on, expected_kwargs,
     ):
         """Past-due transition triggers cancel_all_future_plans with expected args."""
         subscription_id = "sub_test_past_due_123"
@@ -1077,21 +1117,186 @@ class TestStripeEventHandler(TestCase):
             "customer.subscription.updated", subscription_data
         )
 
-        StripeEventHandler.dispatch(mock_event)
+        # override_waffle_switch leaves its value in the request cache, which would leak into later tests.
+        self.addCleanup(RequestCache.clear_all_namespaces)
+        with override_waffle_switch(SSP_PAID_RENEWAL, renewal_switch_on):
+            StripeEventHandler.dispatch(mock_event)
 
-        mock_cancel.assert_called_once_with(self.checkout_intent)
+        mock_cancel.assert_called_once_with(self.checkout_intent, **expected_kwargs)
         mock_send_billing_error.delay.assert_called_once()
         call_kwargs = mock_send_billing_error.delay.call_args.kwargs
         self.assertEqual(call_kwargs.get('checkout_intent_id'), self.checkout_intent.id)
 
+    def _paid_subscription_data(self, subscription_id, renewed, **overrides):
+        """
+        A paid subscription's payload in its first paid year, which starts when the trial ends, or, if ``renewed``,
+        in its second year.
+        """
+        period_start = TRIAL_END + (ONE_YEAR if renewed else 0)
+        return {
+            'id': subscription_id,
+            'object': 'subscription',
+            'status': StripeSubscriptionStatus.ACTIVE,
+            'trial_end': TRIAL_END,
+            'items': {'data': [{'current_period_start': period_start, 'current_period_end': period_start + ONE_YEAR}]},
+            'metadata': self._create_mock_stripe_subscription(self.checkout_intent),
+            **overrides,
+        }
+
+    def _dispatch_paid_subscription_update(self, prior_status, prior_cancel_at, subscription_data, switch_on):
+        """
+        Dispatch a customer.subscription.updated event after a prior one with the given status and cancel_at, and
+        return the event.
+        """
+        _, prior_summary = self._create_existing_event_data_records(
+            subscription_data['id'], subscription_status=prior_status,
+        )
+        prior_summary.subscription_cancel_at = prior_cancel_at
+        prior_summary.save()
+        # override_waffle_switch leaves its value in the request cache, which would leak into later tests.
+        self.addCleanup(RequestCache.clear_all_namespaces)
+        event = self._create_mock_stripe_event('customer.subscription.updated', subscription_data)
+        with override_waffle_switch(SSP_PAID_RENEWAL, switch_on):
+            StripeEventHandler.dispatch(event)
+        return event
+
+    @ddt.data(*PAID_TERM_EMAIL_CASES)
+    @ddt.unpack
+    @mock.patch(f'{HANDLERS_MODULE}.send_renewal_cancellation_confirmation_email_task')
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_cancellation_email_task')
+    def test_paid_cancellation_email_follows_the_term(
+        self, mock_paid_email, mock_renewal_email, renewed, switch_on, renewal_email,
+    ):
+        """
+        Cancelling a renewed term sends the renewal cancellation confirmation; the first paid year, or any term
+        with the switch off, sends the paid cancellation email as before.
+        """
+        cancel_at = TRIAL_END + ONE_YEAR * (2 if renewed else 1)
+        subscription_data = self._paid_subscription_data('sub_test_term_cancel', renewed, cancel_at=cancel_at)
+
+        event = self._dispatch_paid_subscription_update(
+            StripeSubscriptionStatus.ACTIVE, None, subscription_data, switch_on,
+        )
+
+        if renewal_email:
+            # The event's time is when the admin canceled.
+            mock_renewal_email.delay.assert_called_once_with(
+                checkout_intent_id=self.checkout_intent.id, stripe_subscription_id='sub_test_term_cancel',
+                canceled_at_timestamp=event.created,
+            )
+            mock_paid_email.delay.assert_not_called()
+        else:
+            mock_paid_email.delay.assert_called_once_with(
+                checkout_intent_id=self.checkout_intent.id, cancel_at_timestamp=cancel_at,
+            )
+            mock_renewal_email.delay.assert_not_called()
+
+    @ddt.data(*PAID_TERM_EMAIL_CASES)
+    @ddt.unpack
+    @mock.patch(f'{HANDLERS_MODULE}.send_renewal_reinstatement_email_task')
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_reinstatement_email_task')
+    def test_paid_reinstatement_email_follows_the_term(
+        self, mock_paid_email, mock_renewal_email, renewed, switch_on, renewal_email,
+    ):
+        """
+        Reinstating a renewed term sends the renewal reinstatement email; the first paid year, or any term with the
+        switch off, sends the paid reinstatement email as before.
+        """
+        subscription_data = self._paid_subscription_data('sub_test_term_reinstate', renewed)
+
+        event = self._dispatch_paid_subscription_update(
+            StripeSubscriptionStatus.ACTIVE, timezone.now() + timedelta(days=30), subscription_data, switch_on,
+        )
+
+        if renewal_email:
+            # The event's time is when the admin reinstated.
+            mock_renewal_email.delay.assert_called_once_with(
+                checkout_intent_id=self.checkout_intent.id, stripe_subscription_id='sub_test_term_reinstate',
+                reinstated_at_timestamp=event.created,
+            )
+            mock_paid_email.delay.assert_not_called()
+        else:
+            mock_paid_email.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
+            mock_renewal_email.delay.assert_not_called()
+
+    @ddt.data(*PAID_TERM_EMAIL_CASES)
+    @ddt.unpack
+    @mock.patch(f'{HANDLERS_MODULE}.cancel_all_future_plans')
+    @mock.patch(f'{HANDLERS_MODULE}.send_renewal_failed_payment_email_task')
+    @mock.patch(f'{HANDLERS_MODULE}.send_billing_error_email_task')
+    def test_past_due_email_follows_the_term(
+        self, mock_billing_error, mock_renewal_email, _mock_cancel, renewed, switch_on, renewal_email,
+    ):
+        """
+        A renewed term turning past_due sends the renewal failed payment email, as its grace week starts; the first
+        paid year, or any term with the switch off, sends the billing error email as before.
+        """
+        self.checkout_intent.enterprise_uuid = uuid.uuid4()
+        self.checkout_intent.save(update_fields=['enterprise_uuid'])
+        subscription_data = self._paid_subscription_data(
+            'sub_test_term_past_due', renewed, status=StripeSubscriptionStatus.PAST_DUE,
+        )
+
+        self._dispatch_paid_subscription_update(StripeSubscriptionStatus.ACTIVE, None, subscription_data, switch_on)
+
+        if renewal_email:
+            mock_renewal_email.delay.assert_called_once_with(
+                checkout_intent_id=self.checkout_intent.id, stripe_subscription_id='sub_test_term_past_due',
+            )
+            mock_billing_error.delay.assert_not_called()
+        else:
+            mock_billing_error.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
+            mock_renewal_email.delay.assert_not_called()
+
+    @ddt.data(
+        {'transition': 'cancel', 'cancel_was_scheduled': False,
+         'overrides': {'cancel_at': TRIAL_END + 2 * ONE_YEAR},
+         'task': 'send_renewal_cancellation_confirmation_email_task', 'event_time_kwarg': 'canceled_at_timestamp'},
+        {'transition': 'reinstate', 'cancel_was_scheduled': True, 'overrides': {},
+         'task': 'send_renewal_reinstatement_email_task', 'event_time_kwarg': 'reinstated_at_timestamp'},
+        {'transition': 'past_due', 'cancel_was_scheduled': False,
+         'overrides': {'status': StripeSubscriptionStatus.PAST_DUE},
+         'task': 'send_renewal_failed_payment_email_task', 'event_time_kwarg': None},
+    )
+    @ddt.unpack
+    @mock.patch(f'{HANDLERS_MODULE}.cancel_all_future_plans')
+    def test_renewal_term_email_is_queued_once_when_stripe_redelivers_the_event(
+        self, _mock_cancel, transition, cancel_was_scheduled, overrides, task, event_time_kwarg,
+    ):
+        """
+        Stripe delivering an event we already handled again (e.g. after our response was lost) doesn't queue a
+        renewed term's email again, although the redelivery is compared with the same earlier event.
+        """
+        self.checkout_intent.enterprise_uuid = uuid.uuid4()
+        self.checkout_intent.save(update_fields=['enterprise_uuid'])
+        subscription_data = self._paid_subscription_data(f'sub_test_redelivered_{transition}', True, **overrides)
+        _, prior_summary = self._create_existing_event_data_records(
+            subscription_data['id'], subscription_status=StripeSubscriptionStatus.ACTIVE,
+        )
+        prior_summary.subscription_cancel_at = timezone.now() + timedelta(days=30) if cancel_was_scheduled else None
+        prior_summary.save()
+        event = self._create_mock_stripe_event('customer.subscription.updated', subscription_data)
+        self.addCleanup(RequestCache.clear_all_namespaces)
+
+        with mock.patch(f'{HANDLERS_MODULE}.{task}') as mock_task, override_waffle_switch(SSP_PAID_RENEWAL, True):
+            StripeEventHandler.dispatch(event)
+            StripeEventHandler.dispatch(event)
+
+        event_time = {event_time_kwarg: event.created} if event_time_kwarg else {}
+        mock_task.delay.assert_called_once_with(
+            checkout_intent_id=self.checkout_intent.id, stripe_subscription_id=subscription_data['id'], **event_time,
+        )
+
+    @ddt.data(True, False)
     @mock.patch(
         "enterprise_access.apps.customer_billing.stripe_event_handlers.LicenseManagerApiClient",
         autospec=True,
     )
-    def test_cancel_all_future_plans_deactivates_all(self, mock_lms_client):
+    def test_cancel_all_future_plans_deactivates_all(self, include_processed, mock_lms_client):
         """
-        cancel_all_future_plans() patches all future plans, even the ones on processed renewals,
-        and returns their uuids.
+        cancel_all_future_plans() patches all future plans, including the ones on processed renewals unless
+        include_processed is False (past_due during a renewal grace period keeps the plan in effect), and
+        returns their uuids. Renewals whose plan License Manager has not created yet are skipped.
         """
         mock_client = mock_lms_client.return_value
         trial_plan_uuid = uuid.uuid4()
@@ -1109,18 +1314,20 @@ class TestStripeEventHandler(TestCase):
             renewed_subscription_plan_uuid=paid_plan_b_uuid,
             processed_at=None,
         )
-
-        deactivated = cancel_all_future_plans(self.checkout_intent)
-
-        self.assertEqual(set(deactivated), {paid_plan_a_uuid, paid_plan_b_uuid})
-        self.assertEqual(2, mock_client.update_subscription_plan.call_count)
-        mock_client.update_subscription_plan.assert_any_call(
-            str(paid_plan_a_uuid),
-            is_active=False,
+        SelfServiceSubscriptionRenewalFactory.create(
+            checkout_intent=self.checkout_intent,
+            prior_subscription_plan_uuid=paid_plan_b_uuid,
+            renewed_subscription_plan_uuid=None,
+            processed_at=None,
         )
-        mock_client.update_subscription_plan.assert_any_call(
-            str(paid_plan_b_uuid),
-            is_active=False,
+
+        deactivated = cancel_all_future_plans(self.checkout_intent, include_processed=include_processed)
+
+        expected = {paid_plan_a_uuid, paid_plan_b_uuid} if include_processed else {paid_plan_b_uuid}
+        self.assertEqual(set(deactivated), expected)
+        self.assertCountEqual(
+            mock_client.update_subscription_plan.call_args_list,
+            [mock.call(str(plan_uuid), is_active=False) for plan_uuid in expected],
         )
 
     @mock.patch(
@@ -1166,46 +1373,155 @@ class TestStripeEventHandler(TestCase):
             proration_behavior='always_invoice',
         )
 
-    @mock.patch(
-        "enterprise_access.apps.customer_billing.stripe_event_handlers.cancel_all_future_plans"
+    @ddt.data(
+        # Switch off: an early deletion still ends the current plan now, as before.
+        {'switch_on': False, 'keeps_current_plan': False, 'cancel_at': None, 'email_at': 'ended_at'},
+        # Paid up, deleted before the period end (e.g. an immediate cancel in the Stripe Dashboard): access, the
+        # portal's cancel date and the emails all run to the period end.
+        {'keeps_current_plan': True, 'cancel_at': 'period_end', 'email_at': 'period_end'},
+        # Same, but the webhook arrives after the period end: still early, compared with Stripe's ended_at.
+        {
+            'ended_at': -timedelta(days=10), 'period_end': -timedelta(days=5),
+            'keeps_current_plan': True, 'cancel_at': 'period_end', 'email_at': 'period_end',
+        },
+        # Paid up, deleted at the period end after a scheduled cancel: keeps the deletion time, so the
+        # card shows the expired plan as Canceled rather than Ended.
+        {
+            'period_end': -timedelta(minutes=1),
+            'keeps_current_plan': True, 'cancel_at': 'ended_at', 'email_at': 'ended_at',
+        },
+        # Renewal grace period lapsed: year 1 runs to its grace end. Stripe has already moved the period to the
+        # unpaid next term, so no cancel date is kept, and a past_due subscription gets no finalization email.
+        {
+            'prior_status': StripeSubscriptionStatus.PAST_DUE, 'in_grace_period': True,
+            'keeps_current_plan': True, 'cancel_at': None, 'email_at': None,
+        },
+        # Renewal charge failed but the past_due update is not processed yet: same as a lapsed grace period.
+        {'in_grace_period': True, 'keeps_current_plan': True, 'cancel_at': None, 'email_at': 'ended_at'},
+        # Past due outside a grace period (e.g. a failed mid-term invoice): unpaid, so access ends now.
+        {
+            'prior_status': StripeSubscriptionStatus.PAST_DUE,
+            'keeps_current_plan': False, 'cancel_at': None, 'email_at': None,
+        },
+        # Renewal invoice created but not charged yet: Stripe has moved the period to the next term, while the
+        # latest paid renewal started the previous one.
+        {
+            'renewal_effective_date': -timedelta(days=365),
+            'keeps_current_plan': False, 'cancel_at': None, 'email_at': 'ended_at',
+        },
+        # Trial ended, first paid invoice not charged yet: its trial -> paid renewal is not processed.
+        {'renewal_processed': False, 'keeps_current_plan': False, 'cancel_at': None, 'email_at': 'ended_at'},
+        # Deleted over a disputed or failed payment.
+        {'reason': 'payment_disputed', 'keeps_current_plan': False, 'cancel_at': None, 'email_at': 'ended_at'},
+        {'reason': 'payment_failed', 'keeps_current_plan': False, 'cancel_at': None, 'email_at': 'ended_at'},
+        # Only another subscription on the checkout intent has a processed renewal for this period.
+        {
+            'renewal_on_other_subscription': True,
+            'keeps_current_plan': False, 'cancel_at': None, 'email_at': 'ended_at',
+        },
+        # Deleted during the trial: the first paid plan has not started, so it is deactivated; no finalization email.
+        {
+            'prior_status': StripeSubscriptionStatus.TRIALING, 'renewal_processed': False,
+            'keeps_current_plan': False, 'cancel_at': None, 'email_at': None,
+        },
+        # No ended_at in the payload: the deletion time falls back to when the webhook is processed.
+        {
+            'ended_at': None, 'period_end': -timedelta(minutes=1),
+            'keeps_current_plan': True, 'cancel_at': 'ended_at', 'email_at': 'ended_at',
+        },
+        {'ended_at': None, 'keeps_current_plan': True, 'cancel_at': 'period_end', 'email_at': 'period_end'},
+        # No subscription items: the current period is unknown, so it is not treated as paid.
+        {'with_items': False, 'keeps_current_plan': False, 'cancel_at': None, 'email_at': 'ended_at'},
     )
-    @mock.patch(
-        "enterprise_access.apps.customer_billing.stripe_event_handlers.send_finalized_cancelation_email_task"
-    )
+    @ddt.unpack
+    @freeze_time('2026-06-01 12:00:00')
+    @mock.patch(f'{HANDLERS_MODULE}.cancel_all_future_plans')
+    @mock.patch(f'{HANDLERS_MODULE}.send_trial_ended_cancellation_email_task')
+    @mock.patch(f'{HANDLERS_MODULE}.send_paid_subscription_ended_email_task')
+    @mock.patch(f'{HANDLERS_MODULE}.send_finalized_cancelation_email_task')
     def test_subscription_deleted_cancels_future_plans(
-        self, mock_send_cancelation_email, mock_cancel,
+        self, mock_send_cancelation_email, mock_send_ended_email, _mock_trial_ended_email, mock_cancel,
+        keeps_current_plan, cancel_at, email_at,
+        switch_on=True,
+        prior_status=StripeSubscriptionStatus.ACTIVE,
+        in_grace_period=False,
+        reason='cancellation_requested',
+        ended_at=timedelta(0),
+        period_end=timedelta(days=200),
+        with_items=True,
+        renewal_processed=True,
+        renewal_effective_date=timedelta(0),
+        renewal_on_other_subscription=False,
     ):
-        """Subscription deleted event triggers cancel_all_future_plans and sends finalized cancellation email."""
-        subscription_id = "sub_test_past_due_123"
-        subscription_data = {
-            "id": subscription_id,
-            "status": "canceled",
-            "default_payment_method": None,
-            "metadata": self._create_mock_stripe_subscription(self.checkout_intent),
-        }
+        """
+        On deletion the current paid plan is kept until its expiration date (only plans that haven't started are
+        deactivated) when the switch is on and the subscription was paid up or in a renewal grace period.
+        Otherwise every plan is deactivated now. ``ended_at``, ``period_end`` and ``renewal_effective_date`` are
+        offsets: from now, from now, and from the current period start.
 
-        self._create_existing_event_data_records(
-            subscription_id,
-            subscription_status=StripeSubscriptionStatus.ACTIVE,
+        ``cancel_at`` and ``email_at`` name the date expected on the renewal and in the emails: Stripe's deletion
+        time, the period end, or None for no cancel date / no finalization email.
+        """
+        subscription_id = 'sub_test_deleted'
+        now = timezone.now()
+        period_end_at = now + period_end
+        period_start_at = period_end_at - timedelta(days=365)
+        deleted_at = now + ended_at if ended_at is not None else now
+        renewal = SelfServiceSubscriptionRenewalFactory.create(
+            checkout_intent=self.checkout_intent,
+            stripe_subscription_id='sub_test_other' if renewal_on_other_subscription else subscription_id,
+            renewed_subscription_plan_uuid=uuid.uuid4(),
+            processed_at=period_start_at if renewal_processed else None,
+            effective_date=period_start_at + renewal_effective_date,
+            subscription_cancel_at=now,
         )
-
-        # Ensure enterprise_uuid is present so handler proceeds with cancellation
+        self._create_existing_event_data_records(subscription_id, subscription_status=prior_status)
         self.checkout_intent.enterprise_uuid = uuid.uuid4()
-        self.checkout_intent.save(update_fields=["enterprise_uuid"])
+        self.checkout_intent.in_renewal_grace_period = in_grace_period
+        self.checkout_intent.save(update_fields=['enterprise_uuid', 'in_renewal_grace_period'])
+        subscription_data = {
+            'id': subscription_id,
+            'status': 'canceled',
+            'cancellation_details': {'reason': reason},
+            'metadata': self._create_mock_stripe_subscription(self.checkout_intent),
+        }
+        if ended_at is not None:
+            subscription_data['ended_at'] = int(deleted_at.timestamp())
+        if with_items:
+            subscription_data['items'] = {'data': [{
+                'current_period_start': int(period_start_at.timestamp()),
+                'current_period_end': int(period_end_at.timestamp()),
+            }]}
+        mock_event = self._create_mock_stripe_event('customer.subscription.deleted', subscription_data)
 
-        mock_event = self._create_mock_stripe_event(
-            "customer.subscription.deleted", subscription_data
+        with override_waffle_switch(SSP_PAID_RENEWAL, switch_on), self.assertLogs(
+            HANDLERS_MODULE, level='INFO',
+        ) as logs:
+            StripeEventHandler.dispatch(mock_event)
+
+        expected_dates = {'ended_at': deleted_at, 'period_end': period_end_at, None: None}
+        mock_cancel.assert_called_once_with(
+            self.checkout_intent, **({'include_processed': False} if keeps_current_plan else {}),
         )
-
-        StripeEventHandler.dispatch(mock_event)
-
-        mock_cancel.assert_called_once_with(self.checkout_intent)
-        mock_send_cancelation_email.delay.assert_called_once()
-        trial_end_value = mock_send_cancelation_email.delay.call_args_list[0].kwargs['ended_at_timestamp']
-        # Test that we use a default trial end of now if no value can be found in the event.
-        # The different between these two integer timestamps should be small,
-        # certainly less than one second.
-        self.assertLess(timezone.now().timestamp() - trial_end_value, 1)
+        renewal.refresh_from_db()
+        self.assertTrue(renewal.is_canceled)
+        self.assertEqual(renewal.subscription_cancel_at, expected_dates[cancel_at])
+        self.checkout_intent.refresh_from_db()
+        self.assertFalse(self.checkout_intent.in_renewal_grace_period)
+        self.assertEqual(
+            any('deleted before its current period end' in line for line in logs.output),
+            cancel_at == 'period_end',
+        )
+        if email_at:
+            expected_email_kwargs = {
+                'checkout_intent_id': self.checkout_intent.id,
+                'ended_at_timestamp': expected_dates[email_at].timestamp(),
+            }
+            mock_send_cancelation_email.delay.assert_called_once_with(**expected_email_kwargs)
+            if reason == 'cancellation_requested':
+                mock_send_ended_email.delay.assert_called_once_with(**expected_email_kwargs)
+        else:
+            mock_send_cancelation_email.delay.assert_not_called()
 
     def _subscription_deletion_event(self, subscription_id):
         """A ``customer.subscription.deleted`` event for the subscription, with its final item."""
@@ -1333,7 +1649,7 @@ class TestStripeEventHandler(TestCase):
     def test_subscription_deleted_marks_renewals_canceled(
         self, mock_send_cancelation_email, mock_cancel,
     ):
-        """Subscription deleted event marks related renewal records as canceled."""
+        """Subscription deleted event marks related renewal records as canceled and ends any grace period."""
         event_data = StripeEventDataFactory(
             checkout_intent=self.checkout_intent,
             event_type='customer.subscription.created',
@@ -1354,7 +1670,9 @@ class TestStripeEventHandler(TestCase):
         )
 
         self.checkout_intent.enterprise_uuid = uuid.uuid4()
-        self.checkout_intent.save(update_fields=['enterprise_uuid'])
+        # Stripe cancels a subscription whose renewal charge kept failing, ending the grace period.
+        self.checkout_intent.in_renewal_grace_period = True
+        self.checkout_intent.save(update_fields=['enterprise_uuid', 'in_renewal_grace_period'])
 
         mock_event = self._create_mock_stripe_event(
             'customer.subscription.deleted',
@@ -1371,6 +1689,8 @@ class TestStripeEventHandler(TestCase):
         renewal.refresh_from_db()
         self.assertTrue(renewal.is_canceled)
         self.assertIsNone(renewal.subscription_cancel_at)
+        self.checkout_intent.refresh_from_db()
+        self.assertFalse(self.checkout_intent.in_renewal_grace_period)
         mock_cancel.assert_called_once_with(self.checkout_intent)
         mock_send_cancelation_email.delay.assert_called_once()
         call_kwargs = mock_send_cancelation_email.delay.call_args.kwargs
@@ -1550,6 +1870,13 @@ class TestStripeEventHandler(TestCase):
         mock_cancel.assert_called_once_with(self.checkout_intent)
         mock_send_trial_ended_email.delay.assert_called_once_with(checkout_intent_id=self.checkout_intent.id)
 
+    @ddt.data(
+        # Switch off: previous behaviour.
+        {'switch_enabled': False},
+        # Switch on: an unknown last status is not treated as paid up.
+        {'switch_enabled': True},
+    )
+    @ddt.unpack
     @mock.patch(
         "enterprise_access.apps.customer_billing.stripe_event_handlers.cancel_all_future_plans"
     )
@@ -1560,9 +1887,12 @@ class TestStripeEventHandler(TestCase):
         "enterprise_access.apps.customer_billing.stripe_event_handlers.send_finalized_cancelation_email_task"
     )
     def test_subscription_deleted_no_previous_summary_sends_no_email(
-        self, mock_send_cancelation_email, mock_send_trial_ended_email, mock_cancel,
+        self, mock_send_cancelation_email, mock_send_trial_ended_email, mock_cancel, switch_enabled,
     ):
-        """Subscription deleted event with no prior summary sends no email and does not raise."""
+        """
+        Subscription deleted event with no prior summary sends no email and does not raise. With the switch on
+        too, an unknown last status is not treated as paid up: every plan is deactivated and no cancel date kept.
+        """
         subscription_id = "sub_test_no_prior_summary_123"
         subscription_data = {
             "id": subscription_id,
@@ -1570,6 +1900,12 @@ class TestStripeEventHandler(TestCase):
             "ended_at": 1234567890,
             "metadata": self._create_mock_stripe_subscription(self.checkout_intent),
         }
+        renewal = SelfServiceSubscriptionRenewalFactory.create(
+            checkout_intent=self.checkout_intent,
+            stripe_subscription_id=subscription_id,
+            processed_at=timezone.now(),
+            subscription_cancel_at=timezone.now(),
+        )
 
         # Deliberately do not create any prior StripeEventSummary records.
 
@@ -1580,9 +1916,13 @@ class TestStripeEventHandler(TestCase):
             "customer.subscription.deleted", subscription_data
         )
 
-        StripeEventHandler.dispatch(mock_event)
+        with override_waffle_switch(SSP_PAID_RENEWAL, switch_enabled):
+            StripeEventHandler.dispatch(mock_event)
 
         mock_cancel.assert_called_once_with(self.checkout_intent)
+        renewal.refresh_from_db()
+        self.assertTrue(renewal.is_canceled)
+        self.assertIsNone(renewal.subscription_cancel_at)
         mock_send_cancelation_email.delay.assert_not_called()
         mock_send_trial_ended_email.delay.assert_not_called()
 
@@ -2870,6 +3210,7 @@ class TestStripeEventHandler(TestCase):
         self.assertIsNotNone(event_data.handled_at)
 
 
+@ddt.ddt
 class TestInvoiceCreatedHandler(TestCase):
     """
     Tests for the invoice.created event handler that links Stripe invoices
@@ -2902,8 +3243,12 @@ class TestInvoiceCreatedHandler(TestCase):
         StripeEventData.objects.all().delete()
         StripeEventSummary.objects.all().delete()
 
-    def _create_invoice_created_event(self, subscription_id=None, period_start=None, invoice_id=None):
-        """Create a stripe.Event for invoice.created."""
+    def _create_invoice_created_event(self, subscription_id=None, period_start=None, invoice_id=None,
+                                      billing_reason=None, leading_adjustment=False):
+        """
+        Create a stripe.Event for invoice.created. ``leading_adjustment`` lists a one-off invoice item with a
+        different period before the subscription line, as Stripe does for pending invoice items.
+        """
         subscription_id = subscription_id or self.subscription_id
         period_start = period_start or self.period_start_ts
         invoice_id = invoice_id or self.invoice_id
@@ -2920,6 +3265,7 @@ class TestInvoiceCreatedHandler(TestCase):
             'id': invoice_id,
             'customer': self.stripe_customer_id,
             'object': 'invoice',
+            'billing_reason': billing_reason,
             'parent': {
                 'subscription_details': {
                     'metadata': mock_subscription,
@@ -2938,6 +3284,11 @@ class TestInvoiceCreatedHandler(TestCase):
                 ]
             },
         }
+        if leading_adjustment:
+            invoice_data['lines']['data'].insert(0, {
+                'parent': {'type': 'invoice_item_details'},
+                'period': {'start': period_start - 30 * 86400, 'end': period_start - 30 * 86400},
+            })
         event = stripe.Event()
         event.id = f'evt_test_invoice_created_{_rand_numeric_string()}'
         event.created = int(timezone.now().timestamp())
@@ -2961,15 +3312,37 @@ class TestInvoiceCreatedHandler(TestCase):
             stripe_invoice_id=stripe_invoice_id,
         )
 
-    def test_invoice_created_links_invoice_to_renewal(self):
-        """Test that invoice.created handler links invoice ID to matching renewal."""
+    @ddt.data(False, True)
+    def test_invoice_created_links_invoice_to_renewal(self, leading_adjustment):
+        """
+        Test that invoice.created handler links invoice ID to matching renewal, using the subscription line's
+        period even when an adjustment is listed first.
+        """
         renewal = self._create_renewal_with_effective_date()
-        event = self._create_invoice_created_event()
+        event = self._create_invoice_created_event(leading_adjustment=leading_adjustment)
 
         StripeEventHandler.dispatch(event)
 
         renewal.refresh_from_db()
         self.assertEqual(renewal.stripe_invoice_id, self.invoice_id)
+
+    @mock.patch('enterprise_access.apps.customer_billing.stripe_event_handlers.LicenseManagerApiClient')
+    def test_invoice_created_links_trial_to_paid_invoice_with_renewal_switch_on(self, mock_lm_client):
+        """
+        Stripe also bills the first paid invoice, when the trial ends, as a subscription_cycle. With no earlier
+        paid invoice it is not an annual renewal, so the ssp_paid_renewal switch must not stop it being linked.
+        """
+        renewal = self._create_renewal_with_effective_date()
+        event = self._create_invoice_created_event(billing_reason='subscription_cycle')
+
+        # override_waffle_switch leaves its value in the request cache, which would leak into later tests.
+        self.addCleanup(RequestCache.clear_all_namespaces)
+        with override_waffle_switch(SSP_PAID_RENEWAL, True):
+            StripeEventHandler.dispatch(event)
+
+        renewal.refresh_from_db()
+        self.assertEqual(renewal.stripe_invoice_id, self.invoice_id)
+        mock_lm_client.return_value.update_subscription_plan.assert_not_called()
 
     def test_invoice_created_handles_salesforce_style_invoice_payload(self):
         """Test invoice.created ingestion with the Salesforce-style payload shape."""
