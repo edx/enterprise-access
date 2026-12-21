@@ -21,8 +21,9 @@ The learner never sees the reject reason: redeem still answers `not_enough_value
 
 ## Sending one
 
-`subsidy_access_policy/multi_plan_events.py` takes plain dataclasses, not split-planner types, so the planner
-(ENT-12430) maps its result onto them:
+`subsidy_access_policy/multi_plan_events.py` takes plain dataclasses, not split-planner types. The planner
+(ENT-12430, `multi_plan_funding_planner.md`) maps a plan onto them with `SplitPlan.funding_legs()` and
+`SplitPlan.funding_candidates()`:
 
 ```python
 from enterprise_access.apps.subsidy_access_policy.constants import MultiPlanFundingRejectReasons
