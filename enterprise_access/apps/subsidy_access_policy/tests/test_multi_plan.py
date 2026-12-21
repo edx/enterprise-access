@@ -1,6 +1,7 @@
 """
 Tests for the multi-plan split planner. Scenario ids (PLAN-xx, N-xx) are from the ENT-12102 functional test workbook.
 """
+import itertools
 import random
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -8,17 +9,35 @@ from unittest import mock
 from uuid import UUID, uuid4
 
 import ddt
-from django.test import SimpleTestCase
+import requests
+from django.test import SimpleTestCase, TestCase
 
-from enterprise_access.apps.subsidy_access_policy.constants import MultiPlanFundingRejectReasons
+from enterprise_access.apps.subsidy_access_policy.constants import (
+    REASON_CONTENT_NOT_IN_CATALOG,
+    REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY,
+    REASON_POLICY_SPEND_LIMIT_REACHED,
+    REASON_SUBSIDY_EXPIRED,
+    MultiPlanFundingRejectReasons,
+    MultiPlanFundingSkipReasons
+)
+from enterprise_access.apps.subsidy_access_policy.models import REQUEST_CACHE_NAMESPACE
 from enterprise_access.apps.subsidy_access_policy.multi_plan import (
     NoSplitNeeded,
     PlannerBudget,
     SplitPlan,
     SplitRejected,
+    find_candidates,
     plan_split
 )
 from enterprise_access.apps.subsidy_access_policy.multi_plan_events import parse_subsidy_expiration
+from enterprise_access.apps.subsidy_access_policy.tests.factories import (
+    AssignedLearnerCreditAccessPolicyFactory,
+    PerLearnerSpendCapLearnerCreditAccessPolicyFactory
+)
+from enterprise_access.apps.subsidy_access_policy.tests.mixins import MockPolicyDependenciesMixin
+from enterprise_access.apps.subsidy_access_policy.tests.test_multi_plan_events import worked_example_event
+from enterprise_access.apps.subsidy_request.tests.factories import LearnerCreditRequestConfigurationFactory
+from enterprise_access.cache_utils import request_cache
 
 NO_SECONDARY = SplitRejected(MultiPlanFundingRejectReasons.NO_ELIGIBLE_SECONDARY)
 INSUFFICIENT = SplitRejected(MultiPlanFundingRejectReasons.INSUFFICIENT_COMBINED_BALANCE)
@@ -67,7 +86,22 @@ class PlanSplitTests(SimpleTestCase):
         plan = plan_split([secondary, primary], 50000)
 
         self.assertEqual(legs(plan), [(primary, 30000), (secondary, 20000)])
-        self.assertEqual((plan.primary, plan.secondary), (primary, secondary))
+        self.assertEqual((plan.primary, plan.secondary, plan.candidates),
+                         (primary, secondary, ((primary, None), (secondary, None))))
+
+    def test_plan_feeds_the_funded_event(self):
+        """ENT-12441: the worked example's plan gives the ``funded`` event the payload its own tests expect."""
+        expected = worked_example_event()
+        candidates = [
+            budget(leg.spend_available_before_cents, leg.subsidy_expiration, leg.subsidy_uuid,
+                   policy_uuid=leg.subsidy_access_policy_uuid)
+            for leg in expected.legs
+        ]
+        plan = plan_split(candidates, expected.total_price_cents)
+
+        event = worked_example_event(legs=plan.funding_legs(), candidates=plan.funding_candidates())
+
+        self.assertEqual(event.properties(), expected.properties())
 
     @ddt.data(
         # Parsed, not compared as text: as text, the later one sorts first.
@@ -113,7 +147,7 @@ class PlanSplitTests(SimpleTestCase):
         self.assertEqual(plan_split([budget(30000, subsidy_uuid=subsidy)] * 2, 50000), NO_SECONDARY)
 
     def test_secondary_is_the_next_budget_on_another_subsidy(self):
-        """PLAN-06: the secondary skips the primary's subsidy."""
+        """PLAN-06: the secondary skips the primary's subsidy; skip reasons for the funded event."""
         subsidy = uuid4()
         primary, same_subsidy = budget(10000, SOONER, subsidy), budget(20000, SOONER, subsidy)
         secondary, spare = budget(50000, '2027-03-31T00:00:00Z'), budget(80000, LATER, subsidy)
@@ -121,6 +155,12 @@ class PlanSplitTests(SimpleTestCase):
         plan = plan_split([spare, secondary, same_subsidy, primary], 30000)
 
         self.assertEqual(legs(plan), [(primary, 10000), (secondary, 20000)])
+        self.assertEqual(plan.candidates, (
+            (primary, None), (same_subsidy, MultiPlanFundingSkipReasons.SAME_SUBSIDY_AS_PRIMARY),
+            (secondary, None), (spare, MultiPlanFundingSkipReasons.NOT_NEEDED),
+        ))
+        self.assertEqual([c.skip_reason for c in plan.funding_candidates()],
+                         [None, 'same_subsidy_as_primary', None, 'not_needed'])
 
     @ddt.data(
         {'count': 0},  # no candidates
@@ -182,7 +222,7 @@ class PlanSplitTests(SimpleTestCase):
         plan = plan_split([budget(30000, SOONER), budget(40000)], 50000)
 
         with self.assertRaisesRegex(ValueError, 'sum to the price'):
-            SplitPlan(price_cents=50001, legs=plan.legs)
+            SplitPlan(price_cents=50001, legs=plan.legs, candidates=plan.candidates)
 
     @ddt.data(
         {'price': 499.99, 'error': TypeError},  # dollars, as a float
@@ -220,3 +260,172 @@ class PlanSplitTests(SimpleTestCase):
     def test_unreadable_expiration(self, value):
         with self.assertRaises(ValueError):
             parse_subsidy_expiration(value)
+
+
+CONTENT = {'content_key': 'course-v1:edx+subs987+2T2026', 'source': 'edX', 'content_price': 1200}
+
+
+@ddt.ddt
+class FindCandidatesTests(MockPolicyDependenciesMixin, TestCase):
+    """
+    Step 1, on budgets shaped like the ENT-12102 QA seed: budgets A and B (per-learner spend, Browse & Request off,
+    active) on USD subsidies S1 and S2, the assigned, inactive and Browse & Request budgets, and a seat-based
+    subsidy. Subsidy records and aggregates come from the mocked subsidy client.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.customer = uuid4()
+        self.s1, self.s2, self.seats, self.unreachable = uuid4(), uuid4(), uuid4(), uuid4()
+        self.records = {
+            self.s1: {'unit': 'usd_cents', 'current_balance': 30000, 'expiration_datetime': SOONER},
+            self.s2: {'unit': 'usd_cents', 'current_balance': 1_000_000, 'expiration_datetime': LATER},
+            self.seats: {'unit': 'seats', 'current_balance': 100, 'expiration_datetime': LATER},
+        }
+        self.mock_subsidy_client.retrieve_subsidy.side_effect = self._retrieve_subsidy
+        self.redeemed = {}  # policy uuid: total_quantity (negative cents)
+        self.mock_subsidy_client.list_subsidy_transactions.side_effect = lambda subsidy_access_policy_uuid, **_: {
+            'aggregates': {'total_quantity': self.redeemed.get(subsidy_access_policy_uuid, 0)},
+        }
+        self.addCleanup(request_cache(namespace=REQUEST_CACHE_NAMESPACE).clear)
+
+    def _retrieve_subsidy(self, subsidy_uuid):
+        if subsidy_uuid not in self.records:
+            raise requests.exceptions.HTTPError('403 Client Error')
+        return self.records[subsidy_uuid]
+
+    def spend_budget(self, subsidy_uuid, spend_limit=100_000, is_multi_plan_eligible=True, **kwargs):
+        """An opted-in budget like A and B."""
+        return PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+            enterprise_customer_uuid=self.customer, subsidy_uuid=subsidy_uuid, spend_limit=spend_limit,
+            is_multi_plan_eligible=is_multi_plan_eligible, **kwargs,
+        )
+
+    def calls(self):
+        return (self.mock_subsidy_client.retrieve_subsidy.call_count,
+                self.mock_subsidy_client.list_subsidy_transactions.call_count)
+
+    def find(self, *evaluated, content=None):
+        return find_candidates(evaluated, content or CONTENT)
+
+    def test_budgets_a_and_b(self):
+        """The seed's two eligible budgets are candidates, in the order given, as the planner sees them."""
+        budget_a = self.spend_budget(self.s1, spend_limit=None)
+        budget_b = self.spend_budget(self.s2, spend_limit=40000)
+        self.redeemed[budget_b.uuid] = -5000
+
+        candidates = self.find((budget_a, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+                               (budget_b, REASON_POLICY_SPEND_LIMIT_REACHED))
+
+        self.assertEqual(candidates, [
+            PlannerBudget(policy_uuid=budget_a.uuid, subsidy_uuid=self.s1, spend_available_cents=30000,
+                          subsidy_expiration=datetime(2026, 12, 31, tzinfo=timezone.utc), created=budget_a.created),
+            PlannerBudget(policy_uuid=budget_b.uuid, subsidy_uuid=self.s2, spend_available_cents=35000,
+                          subsidy_expiration=datetime(2027, 6, 30, tzinfo=timezone.utc), created=budget_b.created),
+        ])
+
+    def test_only_eligible_budgets_the_learner_can_use(self):
+        """
+        PLAN-05 and N-01: opted-out, Browse & Request, assigned, non-USD, unreachable and no-access budgets are never
+        candidates, even with the opt-in flag left on. can_redeem() fails an inactive or retired one first.
+        """
+        eligible = self.spend_budget(self.s2)
+        bnr_config = LearnerCreditRequestConfigurationFactory(active=True)
+        assigned = AssignedLearnerCreditAccessPolicyFactory(
+            enterprise_customer_uuid=self.customer, subsidy_uuid=self.s1, is_multi_plan_eligible=True,
+        )
+        evaluated = [(policy, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY) for policy in (
+            self.spend_budget(self.s1, is_multi_plan_eligible=False),
+            self.spend_budget(self.s2, learner_credit_request_config=bnr_config),
+            assigned,
+            self.spend_budget(self.seats),
+            self.spend_budget(self.unreachable),
+        )] + [(self.spend_budget(self.s1), REASON_CONTENT_NOT_IN_CATALOG),
+              (self.spend_budget(self.s1), REASON_SUBSIDY_EXPIRED),
+              (eligible, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY)]
+
+        self.assertEqual([c.policy_uuid for c in self.find(*evaluated)], [eligible.uuid])
+
+    @ddt.data(
+        {'content': {**CONTENT, 'source': '2u'}},  # Exec Ed
+        {'content': {}},  # no metadata, so Exec Ed can't be ruled out
+        {'content': None},  # the same
+    )
+    @ddt.unpack
+    def test_exec_ed_has_no_candidates(self, content):
+        """Exec Ed (source 2u) is never split in V1, and nothing is fetched to find that out."""
+        evaluated = [(self.spend_budget(s), REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY) for s in (self.s1, self.s2)]
+
+        self.assertEqual(find_candidates(evaluated, content), [])
+        self.assertEqual(self.calls(), (0, 0))
+
+    @ddt.data(
+        {'spend_limit': 40000, 'redeemed': -40000, 'balance': 30000, 'unreadable': False},  # spend limit used up
+        {'spend_limit': None, 'redeemed': 0, 'balance': 0, 'unreadable': False},  # empty subsidy, no spend limit
+        {'spend_limit': 40000, 'redeemed': 0, 'balance': 0, 'unreadable': False},  # empty subsidy, spend limit left
+        {'spend_limit': 40000, 'redeemed': 0, 'balance': 30000, 'unreadable': True},  # unreadable expiration
+    )
+    @ddt.unpack
+    def test_nothing_left_or_unreadable_is_skipped(self, spend_limit, redeemed, balance, unreadable):
+        policy = self.spend_budget(self.s1, spend_limit=spend_limit)
+        self.redeemed[policy.uuid] = redeemed
+        self.records[self.s1].update(current_balance=balance, expiration_datetime='soon' if unreadable else SOONER)
+
+        self.assertEqual(self.find((policy, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY)), [])
+
+    @ddt.idata({'lookup': lookup, 'error': error} for lookup, error in itertools.product(
+        ('retrieve_subsidy', 'list_subsidy_transactions'),  # the subsidy record, then the aggregates
+        (requests.exceptions.HTTPError('500 Server Error'), requests.exceptions.Timeout('Read timed out'),
+         requests.exceptions.ConnectionError('Connection reset'), requests.exceptions.JSONDecodeError('bad', '', 0)),
+    ))
+    @ddt.unpack
+    def test_failed_lookup_skips_the_budget(self, lookup, error):
+        """Any failed lookup, not only an HTTPError, drops that budget only; the planner never fails the request."""
+        failing, healthy = self.spend_budget(self.s1), self.spend_budget(self.s2)
+        succeed = getattr(self.mock_subsidy_client, lookup).side_effect
+
+        def fail_for_s1(**kwargs):
+            if kwargs['subsidy_uuid'] == self.s1:
+                raise error
+            return succeed(**kwargs)
+        getattr(self.mock_subsidy_client, lookup).side_effect = fail_for_s1
+
+        candidates = self.find((failing, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+                               (healthy, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY))
+
+        self.assertEqual([c.policy_uuid for c in candidates], [healthy.uuid])
+
+    def test_malformed_payload_raises(self):
+        """A missing key is a contract break or a bug, not a failed lookup: it raises instead of skipping the budget."""
+        self.mock_subsidy_client.list_subsidy_transactions.side_effect = lambda **_: {'results': []}
+
+        with self.assertRaises(KeyError):
+            self.find((self.spend_budget(self.s1), REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY))
+
+    def test_remote_calls(self):
+        """
+        N-02 and finding A: with the subsidy records cached, as can-redeem leaves them, only a budget with a spend
+        limit that failed on the subsidy balance costs a call (its aggregates). Budgets that fail a local rule cost
+        nothing, nor does one with no subsidy balance.
+        """
+        balance_failed, limit_failed = self.spend_budget(self.s1), self.spend_budget(self.s2)
+        no_limit = self.spend_budget(self.s2, spend_limit=None)
+        drained_subsidy = self.spend_budget(uuid4())
+        opted_out = self.spend_budget(self.s1, is_multi_plan_eligible=False)
+        self.records[drained_subsidy.subsidy_uuid] = {**self.records[self.s1], 'current_balance': 0}
+        for policy in (balance_failed, limit_failed, no_limit, drained_subsidy, opted_out):
+            policy.subsidy_record()  # can-redeem's sort fetched these
+        limit_failed.aggregates_for_policy()  # can_redeem() fetched these when it checked the spend limit
+        before = self.calls()
+
+        candidates = self.find(
+            (opted_out, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY), (balance_failed, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+            (limit_failed, REASON_POLICY_SPEND_LIMIT_REACHED), (no_limit, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+            (drained_subsidy, REASON_NOT_ENOUGH_VALUE_IN_SUBSIDY),
+        )
+
+        self.assertEqual(len(candidates), 3)
+        self.assertEqual(self.calls(), (before[0], before[1] + 1))
+        self.mock_subsidy_client.list_subsidy_transactions.assert_called_with(
+            subsidy_uuid=self.s1, subsidy_access_policy_uuid=balance_failed.uuid,
+        )
