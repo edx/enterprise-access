@@ -31,18 +31,20 @@ UuidLike = UUID | str
 Expiration = datetime | str | None
 
 
-def _cents(value: int, name: str) -> int:
+def require_cents(value: int, name: str, minimum: int | None = None, maximum: int | None = None) -> int:
     """
-    Return ``value`` if it is an int of USD cents; raise TypeError for anything else (a float, a Decimal, a bool).
+    Return ``value`` if it is an int of USD cents within the bounds; raise TypeError or ValueError otherwise.
     """
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f'{name} must be an int of cents, not {type(value).__name__}')
+    if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+        raise ValueError(f'{name} is out of range: {value}')
     return value
 
 
-def _expiration(value: Expiration) -> str | None:
+def parse_subsidy_expiration(value: Expiration) -> datetime | None:
     """
-    Return ``value`` in one format, UTC ``YYYY-MM-DDTHH:MM:SSZ``; a value without a time zone is UTC. None stays None.
+    Return ``value``, an ISO 8601 string or a datetime, as an aware datetime (UTC if it has no time zone), or None.
     Raise ValueError if it isn't a datetime.
     """
     if value is None:
@@ -52,7 +54,13 @@ def _expiration(value: Expiration) -> str | None:
         raise ValueError(f'subsidy_expiration {value!r} is not a datetime')
     if expiration.tzinfo is None:
         expiration = expiration.replace(tzinfo=timezone.utc)
-    return expiration.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    return expiration
+
+
+def _expiration(value: Expiration) -> str | None:
+    """Return ``value`` in one format, UTC ``YYYY-MM-DDTHH:MM:SSZ``, or None. See ``parse_subsidy_expiration()``."""
+    expiration = parse_subsidy_expiration(value)
+    return expiration and expiration.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -77,7 +85,7 @@ class FundingCandidate:
             'subsidy_access_policy_uuid': str(self.subsidy_access_policy_uuid),
             'subsidy_uuid': str(self.subsidy_uuid),
             'subsidy_expiration': _expiration(self.subsidy_expiration),
-            'spend_available_cents': _cents(self.spend_available_cents, 'spend_available_cents'),
+            'spend_available_cents': require_cents(self.spend_available_cents, 'spend_available_cents'),
             'chosen': self.skip_reason is None,
             'skip_reason': self.skip_reason,
         }
@@ -101,8 +109,9 @@ class FundingLeg:
             'leg_order': leg_order,
             'subsidy_access_policy_uuid': str(self.subsidy_access_policy_uuid),
             'subsidy_uuid': str(self.subsidy_uuid),
-            'quantity_cents': _cents(self.quantity_cents, 'quantity_cents'),
-            'spend_available_before_cents': _cents(self.spend_available_before_cents, 'spend_available_before_cents'),
+            'quantity_cents': require_cents(self.quantity_cents, 'quantity_cents'),
+            'spend_available_before_cents': require_cents(self.spend_available_before_cents,
+                                                          'spend_available_before_cents'),
             'subsidy_expiration': _expiration(self.subsidy_expiration),
         }
 
@@ -138,7 +147,7 @@ class MultiPlanFundedEvent:
         Raises TypeError or ValueError if an amount isn't an int of cents, if there are no legs, if the legs don't sum
         to the price, or if they aren't the chosen candidates.
         """
-        total_price_cents = _cents(self.total_price_cents, 'total_price_cents')
+        total_price_cents = require_cents(self.total_price_cents, 'total_price_cents')
         legs = [leg.properties(leg_order) for leg_order, leg in enumerate(self.legs, start=1)]
         if not legs:
             raise ValueError('funded needs at least one leg')
@@ -158,7 +167,7 @@ class MultiPlanFundedEvent:
             'split_record_uuid': str(self.split_record_uuid),
             'legs': legs,
             'candidates': candidates,
-            'primary_spend_available_after_cents': _cents(
+            'primary_spend_available_after_cents': require_cents(
                 self.primary_spend_available_after_cents, 'primary_spend_available_after_cents',
             ),
         }
