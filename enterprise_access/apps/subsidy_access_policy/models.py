@@ -14,7 +14,7 @@ import requests
 from django.conf import settings
 from django.core.cache import cache as django_cache
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 from django_extensions.db.models import TimeStampedModel
 from edx_django_utils.cache.utils import get_cache_key
@@ -112,6 +112,8 @@ ALLOW_LATE_ENROLLMENT_KEY = 'allow_late_enrollment'
 
 REQUEST_CACHE_NAMESPACE = 'subsidy_access_policy'
 POLICY_LOCK_RESOURCE_NAME = 'subsidy_access_policy'
+# Tries at create_deposit()'s locked spend_limit raise, when concurrent deposits make its subsidy read stale.
+SPEND_LIMIT_RAISE_ATTEMPTS = 3
 logger = logging.getLogger(__name__)
 
 
@@ -1229,8 +1231,15 @@ class SubsidyAccessPolicy(TimeStampedModel):
 
         Alternatively, this is referred to as a "Top-Up".
 
+        Every call sends a new ``idempotency_key``: without one, openedx-ledger rejects an equal deposit under the same
+        reference ID to another budget of this subsidy as a duplicate, and a reused key would add no funds. Call it
+        outside any transaction: ``_raise_stored_spend_limit()`` locks the policy's row.
+
         Raises:
             SubsidyAPIHTTPError if the Subsidy API request failed.
+            requests.exceptions.RequestException (not an HTTPError) if a request got no response: the deposit may have
+                been made. spend_limit is unchanged.
+            ValidationError if the raised spend_limit fails validation: the deposit was made. spend_limit is unchanged.
         """
         deposit_kwargs = {
             "subsidy_uuid": self.subsidy_uuid,
@@ -1238,6 +1247,7 @@ class SubsidyAccessPolicy(TimeStampedModel):
             "sales_contract_reference_id": sales_contract_reference_id,
             "sales_contract_reference_provider": sales_contract_reference_provider,
             "metadata": metadata,
+            "idempotency_key": f"policy-{self.uuid}-deposit-{uuid4()}",
         }
         logger.info("Attempting deposit creation with arguments %s", deposit_kwargs)
         try:
@@ -1245,8 +1255,45 @@ class SubsidyAccessPolicy(TimeStampedModel):
         except requests.exceptions.HTTPError as exc:
             logger.exception("Deposit creation request failed, skipping updating policy spend_limit.")
             raise SubsidyAPIHTTPError() from exc
-        self.spend_limit += desired_deposit_quantity
-        self.save()
+        self._raise_stored_spend_limit(desired_deposit_quantity)
+
+    def _raise_stored_spend_limit(self, quantity):
+        """
+        Raise the stored spend_limit (not a stale copy's) by ``quantity``, already deposited, under a row lock, and set
+        ``self.spend_limit``; a policy with no spend_limit is left unchanged. The subsidy is read before the lock, so
+        ``save()``'s check makes no network call under it. When another budget's raise lands in between, the check
+        fails: if a fresh read shows total_deposits grew, only the raise is retried (``SPEND_LIMIT_RAISE_ATTEMPTS``).
+        """
+        deposits_read = self._fresh_total_deposits()
+        for attempt in range(1, SPEND_LIMIT_RAISE_ATTEMPTS + 1):
+            try:
+                with transaction.atomic():
+                    policy = SubsidyAccessPolicy.objects.select_for_update().get(uuid=self.uuid)
+                    if policy.spend_limit is not None:
+                        policy.spend_limit += quantity
+                        policy.save()
+                self.spend_limit = policy.spend_limit
+                return
+            except ValidationError as exc:
+                # Only the spend_limit check reads the subsidy: another check's failure would repeat.
+                if 'spend_limit' not in getattr(exc, 'error_dict', {}) or attempt == SPEND_LIMIT_RAISE_ATTEMPTS:
+                    raise
+                deposits_now = self._fresh_total_deposits()
+                if deposits_now <= deposits_read:
+                    raise
+                logger.warning(
+                    'Retrying spend_limit raise of policy %s by %s: total_deposits grew from %s to %s (try %s of %s).',
+                    self.uuid, quantity, deposits_read, deposits_now, attempt + 1, SPEND_LIMIT_RAISE_ATTEMPTS,
+                )
+                deposits_read = deposits_now
+
+    def _fresh_total_deposits(self):
+        """
+        Refetch the cached subsidy record ``save()`` validates against. A failed HTTP read returns 0, not an error that
+        would look like a failed deposit.
+        """
+        self.clear_cached_subsidy_record()
+        return self.total_deposits_for_subsidy
 
     def delete(self, *args, **kwargs):
         """

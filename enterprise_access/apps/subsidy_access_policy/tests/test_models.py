@@ -11,7 +11,8 @@ import pytest
 import requests
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.test import TestCase
+from django.db import connection
+from django.test import TestCase, TransactionTestCase
 
 from enterprise_access.apps.content_assignments.constants import (
     AssignmentActionErrors,
@@ -55,6 +56,7 @@ from enterprise_access.apps.subsidy_access_policy.exceptions import MissingAssig
 from enterprise_access.apps.subsidy_access_policy.models import (
     ALLOW_LATE_ENROLLMENT_KEY,
     REQUEST_CACHE_NAMESPACE,
+    SPEND_LIMIT_RAISE_ATTEMPTS,
     AssignedLearnerCreditAccessPolicy,
     PerLearnerEnrollmentCreditAccessPolicy,
     PerLearnerSpendCreditAccessPolicy,
@@ -84,6 +86,10 @@ from .mixins import MockPolicyDependenciesMixin
 ACTIVE_LEARNER_SPEND_CAP_POLICY_UUID = uuid4()
 ACTIVE_LEARNER_ENROLL_CAP_POLICY_UUID = uuid4()
 ACTIVE_ASSIGNED_LEARNER_CREDIT_POLICY_UUID = uuid4()
+DEPOSIT_KWARGS = {
+    'desired_deposit_quantity': 2000, 'sales_contract_reference_id': 'test-ref-id',
+    'sales_contract_reference_provider': 'test-slug',
+}
 
 
 @ddt.ddt
@@ -929,6 +935,13 @@ class SubsidyAccessPolicyTests(MockPolicyDependenciesMixin, TestCase):
             'api_side_effect': requests.exceptions.HTTPError,
             'expected_spend_limit': 100,
         },
+        # A policy with no spend_limit has no cap to raise: it is left unchanged.
+        {
+            'old_spend_limit': None,
+            'deposit_quantity': 50,
+            'api_side_effect': None,
+            'expected_spend_limit': None,
+        },
     )
     @ddt.unpack
     def test_create_deposit(
@@ -945,9 +958,8 @@ class SubsidyAccessPolicyTests(MockPolicyDependenciesMixin, TestCase):
             spend_limit=old_spend_limit,
             per_learner_spend_limit=None,
         )
-        subsidy_record_patcher = patch.object(policy, 'subsidy_record')
-        mock_subsidy_record = subsidy_record_patcher.start()
-        mock_subsidy_record.return_value = {
+        # create_deposit() raises a reloaded copy, so mock the subsidy, not this instance's subsidy_record().
+        self.mock_subsidy_client.retrieve_subsidy.return_value = {
             'id': 1,
             'active_datetime': datetime.utcnow() - timedelta(days=1),
             'expiration_datetime': datetime.utcnow() + timedelta(days=1),
@@ -970,9 +982,89 @@ class SubsidyAccessPolicyTests(MockPolicyDependenciesMixin, TestCase):
             sales_contract_reference_id='test-ref-id',
             sales_contract_reference_provider='test-slug',
             metadata={'foo': 'bar'},
+            idempotency_key=ANY,
         )
         policy.refresh_from_db()
         assert policy.spend_limit == expected_spend_limit
+
+    def test_create_deposit_equal_deposits_to_budgets_sharing_a_subsidy(self):
+        """
+        Equal deposits under one sales contract reference ID, to budgets that share a subsidy, all succeed (ENT-12609).
+
+        The fake below behaves like openedx-ledger: a deposit sent without an idempotency_key is keyed by subsidy,
+        quantity and sales contract reference ID, so a second such deposit is rejected as a duplicate (422). A repeated
+        idempotency_key would get the original deposit back and add no funds, so the fake rejects that too. The last
+        deposit comes from a copy loaded before the first (an overlapping request), and must not lose the first raise.
+        SQLite ignores select_for_update(): this proves the stored value is raised, not the lock.
+        """
+        used_keys = set()
+
+        def fake_create_subsidy_deposit(**kwargs):
+            key = kwargs.get('idempotency_key') or (
+                '{subsidy_uuid}-deposit-{desired_deposit_quantity}-sales-contract-{sales_contract_reference_id}'
+            ).format(**kwargs)
+            if key in used_keys:
+                raise requests.exceptions.HTTPError('422: duplicate deposit')
+            used_keys.add(key)
+            return {'uuid': str(uuid4())}
+
+        self.mock_subsidy_client.create_subsidy_deposit.side_effect = fake_create_subsidy_deposit
+        first_policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(spend_limit=100, per_learner_spend_limit=None)
+        stale_copy = SubsidyAccessPolicy.objects.get(uuid=first_policy.uuid)
+        second_policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+            subsidy_uuid=first_policy.subsidy_uuid, spend_limit=100, per_learner_spend_limit=None,
+        )
+        policies = (first_policy, second_policy, stale_copy)
+
+        with patch.object(SubsidyAccessPolicy, 'subsidy_record', return_value={'total_deposits': 9999}):
+            for policy in policies:
+                policy.create_deposit(**DEPOSIT_KWARGS)
+
+        deposit_calls = self.mock_subsidy_client.create_subsidy_deposit.call_args_list
+        sent_keys = [call.kwargs['idempotency_key'] for call in deposit_calls]
+        assert len(set(sent_keys)) == 3
+        for key, policy in zip(sent_keys, policies):
+            assert key.startswith(f'policy-{policy.uuid}-deposit-')
+        # The caller's copy shows the stored spend_limit.
+        assert stale_copy.spend_limit == 4100
+        first_policy.refresh_from_db()
+        second_policy.refresh_from_db()
+        assert first_policy.spend_limit == 4100
+        assert second_policy.spend_limit == 2100
+
+    @ddt.data(
+        # The first read fails (counted as 0 deposits), so the check fails; the re-read shows the deposit: retried.
+        {'subsidy_reads': [requests.exceptions.HTTPError(), 2100], 'failed_field': None},
+        # total_deposits didn't change: the raise really exceeds the deposits.
+        {'subsidy_reads': [2099, 2099]},
+        # total_deposits grew before every try, but never enough: give up after the last.
+        {'subsidy_reads': list(range(2100 - SPEND_LIMIT_RAISE_ATTEMPTS, 2100))},
+        # A legacy row breaks another check: only the spend_limit check reads the subsidy, so it isn't read again.
+        {'subsidy_reads': [2100], 'enrollment_limit': 5, 'failed_field': 'per_learner_enrollment_limit'},
+    )
+    @ddt.unpack
+    def test_create_deposit_spend_limit_check(self, subsidy_reads, enrollment_limit=None, failed_field='spend_limit'):
+        """
+        When the raise fails validation, it is retried only while the spend_limit check fails and a fresh read shows
+        total_deposits grew, at most SPEND_LIMIT_RAISE_ATTEMPTS times. If no try passes, the ValidationError is raised
+        and spend_limit is unchanged. The deposit is never repeated.
+        """
+        policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(spend_limit=100, per_learner_spend_limit=None)
+        SubsidyAccessPolicy.objects.filter(uuid=policy.uuid).update(per_learner_enrollment_limit=enrollment_limit)
+        # One answer per read: a further read would raise StopIteration.
+        self.mock_subsidy_client.retrieve_subsidy.side_effect = [
+            read if isinstance(read, Exception) else {'total_deposits': read} for read in subsidy_reads
+        ]
+
+        with self.assertRaises(ValidationError) if failed_field else contextlib.nullcontext() as context:
+            policy.create_deposit(**DEPOSIT_KWARGS)
+
+        if failed_field:
+            assert list(context.exception.error_dict) == [failed_field]
+        self.mock_subsidy_client.create_subsidy_deposit.assert_called_once()
+        assert self.mock_subsidy_client.retrieve_subsidy.call_count == len(subsidy_reads)
+        policy.refresh_from_db()
+        assert policy.spend_limit == (100 if failed_field else 2100)
 
     def test_per_learner_spend_policy_can_redeem_with_bnr_enabled(self):
         """
@@ -1305,6 +1397,56 @@ class SubsidyAccessPolicyTests(MockPolicyDependenciesMixin, TestCase):
                 source=AssignmentSources.API,
                 correlation_id=None,
             )
+
+
+class SubsidyAccessPolicyCreateDepositNetworkCallsTests(MockPolicyDependenciesMixin, TransactionTestCase):
+    """
+    create_deposit() calls enterprise-subsidy only outside the transaction that raises spend_limit, so the policy's
+    row is never locked during a network call. A TransactionTestCase: under a TestCase, it is always in a transaction.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(request_cache(namespace=REQUEST_CACHE_NAMESPACE).clear)
+
+    def test_spend_limit_raise_is_retried_after_a_deposit_to_another_budget(self):
+        """
+        Another request deposits to a second budget of the subsidy and raises its spend_limit between this call's
+        subsidy read and its lock. The raised spend_limit then fails validation against the stale total_deposits, so
+        the subsidy is read again after the rollback, and the locked update, not the deposit, is retried.
+        """
+        policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(spend_limit=100, per_learner_spend_limit=None)
+        other_policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+            enterprise_customer_uuid=policy.enterprise_customer_uuid, subsidy_uuid=policy.subsidy_uuid,
+            spend_limit=100, per_learner_spend_limit=None,
+        )
+        # Both budgets' spend limits, plus this call's deposit.
+        total_deposits = 200 + 2000
+        calls = []
+
+        def create_subsidy_deposit(**kwargs):
+            calls.append(('create_subsidy_deposit', connection.in_atomic_block))
+
+        def retrieve_subsidy(**kwargs):
+            nonlocal total_deposits
+            calls.append(('retrieve_subsidy', connection.in_atomic_block))
+            record = {'total_deposits': total_deposits}
+            if len(calls) == 2:
+                # Right after this call's first read, the other request deposits 2000 and raises other_policy.
+                total_deposits += 2000
+                SubsidyAccessPolicy.objects.filter(uuid=other_policy.uuid).update(spend_limit=2100)
+            return record
+
+        self.mock_subsidy_client.create_subsidy_deposit.side_effect = create_subsidy_deposit
+        self.mock_subsidy_client.retrieve_subsidy.side_effect = retrieve_subsidy
+
+        policy.create_deposit(**DEPOSIT_KWARGS)
+
+        # One deposit, then two reads of the subsidy, none of them inside the transaction.
+        assert calls == [('create_subsidy_deposit', False), ('retrieve_subsidy', False), ('retrieve_subsidy', False)]
+        policy.refresh_from_db()
+        assert policy.spend_limit == 2100
+        assert policy.total_spend_limits_for_subsidy == total_deposits
 
 
 @ddt.ddt

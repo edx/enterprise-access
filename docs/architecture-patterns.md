@@ -322,7 +322,8 @@ before `transaction.atomic()` opens, so the lock is never held across a network 
 - **Lock rows in one fixed order** (e.g. the policy, then the top-up) and re-check the state under the lock, since the
   record may have moved while you were reading.
 - **Call it outside any transaction.** Inside one, the block is a savepoint, and InnoDB keeps its row locks after the
-  savepoint rolls back, until the outer transaction ends.
+  savepoint rolls back, until the outer transaction ends. Wrap a view that calls it in
+  `transaction.non_atomic_requests`, in case `ATOMIC_REQUESTS` is on, and test `resolve(url).func._non_atomic_requests`.
 - **Testing:** under `TestCase`, `connection.in_atomic_block` is always `True`; use a `TransactionTestCase` and record
   `connection.in_atomic_block` from the mocked client to prove the call happened outside the block. Example:
   `customer_billing/top_up_fulfillment.py`, `docs/references/learner_credit_top_ups.md`.
@@ -363,6 +364,17 @@ transaction. A learner can call that endpoint, so any key that downstream reader
 `approved_by`) must come from our own records, and a same-named key in the request must be removed, not just
 overwritten when we have a value. Strip it where the request enters (the request serializer), not in one policy
 type's `redeem()`, or the other policy types keep the hole. See `APPROVAL_METADATA_KEYS`.
+
+### 36. Deposits to enterprise-subsidy: always send an idempotency key, and a new one for new money
+
+Send `idempotency_key` with every `create_subsidy_deposit` call. Without one, openedx-ledger keys the deposit by ledger,
+quantity and sales contract reference ID, so an equal deposit under the same reference ID to another budget of the same
+subsidy fails as a duplicate. Derive the key from the record that stands for the deposit (a top-up's `lc-top-up-<uuid>`),
+or make it random (the admin tool's `policy-<policy uuid>-deposit-<uuid4>`), never from the amount and reference ID: a
+repeated key returns the original deposit with a 200 and adds no funds. With a fresh key per call, overlapping deposits
+all go through, so raise `spend_limit` on the stored row under a lock (pattern 32), and answer a failure that can follow
+a deposit (a 5xx, no response, a failed raise) with "the deposit may exist", not a resubmit. See
+`docs/references/admin_deposit_funds.md`.
 
 ### Key Takeaways for Implementation:
 - Check permissions early using `@permission_required` decorator
