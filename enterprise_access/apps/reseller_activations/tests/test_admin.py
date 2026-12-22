@@ -10,13 +10,14 @@ from enterprise_access.apps.core.tests.factories import UserFactory
 from enterprise_access.apps.reseller_activations.admin import (
     ResellerInboundEventAdmin,
     ResellerOrderItemAdmin,
+    ResellerProductAdmin,
     mask_identifier
 )
-from enterprise_access.apps.reseller_activations.models import ResellerInboundEvent, ResellerOrderItem
+from enterprise_access.apps.reseller_activations.models import ResellerInboundEvent, ResellerOrderItem, ResellerProduct
 from enterprise_access.apps.reseller_activations.tests.factories import (
     ResellerInboundEventFactory,
     ResellerOrderItemFactory,
-    uhc_bill_payload
+    ResellerProductFactory
 )
 
 EFID = 'member-efid-1234567890'
@@ -52,14 +53,35 @@ class AdminTestCase(TestCase):
         self.client.force_login(UserFactory(is_staff=True, is_superuser=True))
 
 
+class ResellerProductAdminTests(AdminTestCase):
+    """
+    Products can be edited, with history.
+    """
+
+    def test_change_page_and_history(self):
+        product = ResellerProductFactory()
+        for name in ('changelist', 'change', 'history'):
+            args = [] if name == 'changelist' else [product.pk]
+            response = self.client.get(reverse(f'admin:reseller_activations_resellerproduct_{name}', args=args))
+            self.assertEqual(response.status_code, 200)
+            self.assertContains(response, product.product_id)
+
+    def test_editable(self):
+        request = RequestFactory().get('/')
+        request.user = UserFactory(is_staff=True, is_superuser=True)
+        model_admin = ResellerProductAdmin(ResellerProduct, admin.site)
+        self.assertTrue(model_admin.has_add_permission(request))
+        self.assertTrue(model_admin.has_change_permission(request))
+
+
 class ResellerInboundEventAdminTests(AdminTestCase):
     """
-    The event admin shows the payload with the EFID masked.
+    The event admin never shows a raw subject (the EFID).
     """
 
     def setUp(self):
         super().setUp()
-        self.event = ResellerInboundEventFactory(payload=uhc_bill_payload(efid=EFID))
+        self.event = ResellerInboundEventFactory(subject=EFID)
 
     def test_change_list(self):
         response = self.client.get(reverse('admin:reseller_activations_resellerinboundevent_changelist'))
@@ -76,8 +98,16 @@ class ResellerInboundEventAdminTests(AdminTestCase):
         self.assertContains(response, 'order-item-id')
         self.assertNotContains(response, EFID)
 
-    def test_change_page_shows_a_payload_without_a_subject(self):
-        event = ResellerInboundEventFactory(payload=['not', 'an', 'object'])
+    def test_change_page_masks_a_subject_inside_the_data(self):
+        event = ResellerInboundEventFactory(data={'subject': EFID})
+        response = self.client.get(
+            reverse('admin:reseller_activations_resellerinboundevent_change', args=[event.pk]),
+        )
+        self.assertContains(response, MASKED_EFID)
+        self.assertNotContains(response, EFID)
+
+    def test_change_page_shows_data_that_is_not_an_object(self):
+        event = ResellerInboundEventFactory(data=['not', 'an', 'object'])
         response = self.client.get(
             reverse('admin:reseller_activations_resellerinboundevent_change', args=[event.pk]),
         )
@@ -94,11 +124,11 @@ class ResellerOrderItemAdminTests(AdminTestCase):
         super().setUp()
         self.item = ResellerOrderItemFactory(efid=EFID)
 
-    def test_change_list_masks_the_efid(self):
+    def test_change_list_leaves_out_the_efid(self):
         response = self.client.get(reverse('admin:reseller_activations_resellerorderitem_changelist'))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, self.item.order_item_id)
-        self.assertContains(response, MASKED_EFID)
+        self.assertNotContains(response, MASKED_EFID)
         self.assertNotContains(response, EFID)
 
     def test_search_finds_an_exact_efid(self):
