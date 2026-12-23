@@ -16,14 +16,14 @@ analytics-python==1.4.post1
     # via -r requirements/base.in
 annotated-types==0.8.0
     # via pydantic
-anthropic==2.20.0
+anthropic==2.25.0
     # via -r requirements/base.in
 anyio==4.16.0
     # via
     #   anthropic
     #   httpx2
     #   openai
-asgiref==3.13.0
+asgiref==3.14.0
     # via
     #   django
     #   django-cors-headers
@@ -150,7 +150,7 @@ django-object-actions==5.1.2
     # via -r requirements/base.in
 django-simple-history==3.13.0
     # via -r requirements/base.in
-django-waffle==5.0.0
+django-waffle==6.0.0
     # via
     #   -r requirements/base.in
     #   edx-django-utils
@@ -202,7 +202,7 @@ edx-django-utils==8.2.1
     #   edx-rest-api-client
     #   edx-toggles
     #   openedx-events
-edx-drf-extensions==10.11.0
+edx-drf-extensions==10.11.1
     # via
     #   -r requirements/base.in
     #   edx-rbac
@@ -249,7 +249,7 @@ inflection==0.6.1
     #   drf-yasg
 jinja2==3.1.6
     # via code-annotations
-jiter==0.19.0
+jiter==0.21.0
     # via
     #   anthropic
     #   openai
@@ -277,15 +277,15 @@ oauthlib==4.0.1
     # via
     #   requests-oauthlib
     #   social-auth-core
-openai==3.68.0
+openai==3.76.1
     # via -r requirements/base.in
 openedx-atlas==1.0.0
     # via -r requirements/base.in
-openedx-events==11.3.0
+openedx-events==11.4.0
     # via
     #   -r requirements/base.in
     #   edx-event-bus-kafka
-opentelemetry-api==1.46.1
+opentelemetry-api==1.46.2
     # via anthropic
 packaging==26.4
     # via drf-yasg
@@ -305,7 +305,7 @@ pydantic==2.14.4
     #   openai
 pydantic-core==2.50.5
     # via pydantic
-pygments==2.21.0
+pygments==2.21.1
     # via -r requirements/base.in
 pyjwt[crypto]==2.15.1
     # via
@@ -333,7 +333,7 @@ pytz==2026.6
     #   -r requirements/base.in
     #   drf-yasg
     #   snowflake-connector-python
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   -r requirements/base.in
     #   code-annotations
@@ -341,7 +341,7 @@ pyyaml==6.0.4
     #   drf-yasg
     #   edx-django-release-util
     #   swagger-spec-validator
-redis==8.2.0
+redis==8.2.1
     # via -r requirements/base.in
 referencing==0.37.0
     # via
@@ -398,7 +398,7 @@ stevedore==5.10.0
     #   code-annotations
     #   edx-django-utils
     #   edx-opaque-keys
-stripe==17.1.0
+stripe==17.2.0
     # via -r requirements/base.in
 swagger-spec-validator==3.0.4
     # via drf-yasg
@@ -435,7 +435,7 @@ uritemplate==4.2.0
     # via
     #   drf-spectacular
     #   drf-yasg
-urllib3==2.8.0
+urllib3==2.8.1
     # via requests
 vine==5.1.0
     # via
