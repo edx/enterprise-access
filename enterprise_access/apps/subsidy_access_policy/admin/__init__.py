@@ -132,7 +132,10 @@ class BaseSubsidyAccessPolicyMixin(DjangoObjectActions, SimpleHistoryAdmin):
             ),
             re_path(
                 r"^([^/]+)/deposit_funds",
-                self.admin_site.admin_view(SubsidyAccessPolicyDepositFundsView.as_view()),
+                # Opt out of ATOMIC_REQUESTS: create_deposit() must run outside any transaction.
+                transaction.non_atomic_requests(
+                    self.admin_site.admin_view(SubsidyAccessPolicyDepositFundsView.as_view()),
+                ),
                 name=UrlNames.DEPOSIT_FUNDS,
             ),
         ]

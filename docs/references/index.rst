@@ -5,6 +5,7 @@ References
 
 Reference notes on specific features. These are Markdown files, read on GitHub rather than built by Sphinx.
 
+- `Admin "Deposit Funds" tool <admin_deposit_funds.md>`_
 - `Algolia search <algolia_search.md>`_
 - `Assignment course run ended expiration <assignment_course_run_ended_expiration.md>`_
 - `Assignment email suppression <assignment_email_suppression.md>`_

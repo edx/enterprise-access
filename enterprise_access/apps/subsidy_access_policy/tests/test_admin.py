@@ -7,9 +7,12 @@ from unittest import mock
 from uuid import uuid4
 
 import ddt
+import requests
+from django.conf import settings
 from django.contrib.admin.models import ADDITION, LogEntry
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import Permission
+from django.contrib.messages import get_messages
 from django.http import HttpRequest
 from django.test import TestCase
 from django.urls import resolve, reverse
@@ -21,8 +24,9 @@ from ..admin import PerLearnerSpendCreditAccessPolicy as PerLearnerSpendCreditAc
 from ..admin.forms import BulkForcedPolicyRedemptionForm
 from ..admin.utils import UrlNames
 from ..api import GEAG_DATETIME_FMT
-from ..models import ForcedPolicyRedemption, PerLearnerSpendCreditAccessPolicy
+from ..models import ForcedPolicyRedemption, PerLearnerSpendCreditAccessPolicy, SubsidyAccessPolicy
 from .factories import ForcedPolicyRedemptionFactory, PerLearnerSpendCapLearnerCreditAccessPolicyFactory
+from .mixins import MockPolicyDependenciesMixin
 
 
 class PerLearnerSpendCreditAccessPolicyAdminTests(TestCase):
@@ -44,6 +48,110 @@ class PerLearnerSpendCreditAccessPolicyAdminTests(TestCase):
             assert 'is_multi_plan_eligible' in self.policy_admin.get_form(self.request, instance).base_fields
             assert 'is_multi_plan_eligible' not in self.policy_admin.get_readonly_fields(self.request, instance)
         assert 'is_multi_plan_eligible' in self.policy_admin.history_list_display
+
+
+@ddt.ddt
+class SubsidyAccessPolicyDepositFundsViewTests(MockPolicyDependenciesMixin, TestCase):
+    """
+    Tests for the "Deposit Funds" admin view.
+    """
+    sales_contract_reference_id = '00kAB0000001aBcDEF'
+
+    def setUp(self):
+        super().setUp()
+        # Saving a raised spend_limit checks it against the subsidy's total deposits.
+        subsidy_record_patcher = mock.patch.object(
+            SubsidyAccessPolicy, 'subsidy_record', return_value={'total_deposits': 10_000_000},
+        )
+        self.mock_subsidy_record = subsidy_record_patcher.start()
+        self.addCleanup(subsidy_record_patcher.stop)
+
+        self.client.force_login(UserFactory(is_staff=True, is_superuser=True))
+        self.policy = PerLearnerSpendCapLearnerCreditAccessPolicyFactory(
+            spend_limit=1_200_000,
+            per_learner_spend_limit=None,
+        )
+        self.url = reverse('admin:' + UrlNames.DEPOSIT_FUNDS, args=(self.policy.uuid,))
+        self.form_data = {
+            'desired_quantity_usd': 20000,
+            'sales_contract_reference_id': self.sales_contract_reference_id,
+        }
+
+    def test_view_is_not_atomic_request(self):
+        # Under ATOMIC_REQUESTS, create_deposit()'s atomic block would be a savepoint, and its row lock would outlive a
+        # rollback while the retry reads the subsidy.
+        self.assertTrue(getattr(resolve(self.url).func, '_non_atomic_requests', None))
+
+    def test_deposit_sends_an_idempotency_key_and_raises_the_spend_limit(self):
+        response = self.client.post(self.url, self.form_data)
+
+        self.assertRedirects(response, self.url, fetch_redirect_response=False)
+        self.mock_subsidy_client.create_subsidy_deposit.assert_called_once_with(
+            subsidy_uuid=self.policy.subsidy_uuid,
+            desired_deposit_quantity=2_000_000,
+            sales_contract_reference_id=self.sales_contract_reference_id,
+            sales_contract_reference_provider=settings.SALES_CONTRACT_REFERENCE_PROVIDER_SLUG,
+            metadata=None,
+            idempotency_key=mock.ANY,
+        )
+        assert [str(message) for message in get_messages(response.wsgi_request)] == ['Successfully deposited funds.']
+        self.policy.refresh_from_db()
+        assert self.policy.spend_limit == 3_200_000
+
+    @ddt.data(422, 429)
+    def test_refused_deposit_is_shown_on_the_form(self, status_code):
+        """
+        A deposit that enterprise-subsidy refused (a 4xx) shows the form again, with what was entered and the HTTP
+        status, not a 500 (ENT-12609). Nothing was deposited, so the operator may correct the form and submit it again.
+        create_deposit() has already logged it, so the view doesn't.
+        """
+        self.mock_subsidy_client.create_subsidy_deposit.side_effect = requests.exceptions.HTTPError(
+            response=mock.Mock(status_code=status_code),
+        )
+
+        with self.assertLogs('enterprise_access.apps.subsidy_access_policy', level='ERROR') as logs:
+            response = self.client.post(self.url, self.form_data)
+
+        assert response.status_code == 200
+        self.assertTemplateUsed(response, 'subsidy_access_policy/admin/deposit_funds.html')
+        assert response.context['deposit_funds_form'].data['sales_contract_reference_id'] == (
+            self.sales_contract_reference_id
+        )
+        self.assertContains(response, f'HTTP {status_code}')
+        assert len(get_messages(response.wsgi_request)) == 1
+        assert not any(record.name.endswith('.admin.views') for record in logs.records)
+        self.mock_subsidy_client.create_subsidy_deposit.assert_called_once()
+        self.policy.refresh_from_db()
+        assert self.policy.spend_limit == 1_200_000
+
+    @ddt.data(
+        # A 5xx (a gateway can send one after the deposit was made), or no response at all.
+        requests.exceptions.HTTPError(response=mock.Mock(status_code=503)),
+        requests.exceptions.ConnectionError(),
+        requests.exceptions.SSLError(),
+        requests.exceptions.ReadTimeout(),
+        # The deposit was made, but the raised spend_limit fails validation.
+        None,
+    )
+    def test_possible_deposit_redirects_to_an_empty_form(self, deposit_error):
+        """
+        When the deposit may have been made, the view logs it and redirects to an empty form, with a message that names
+        the amount and the reference ID and sends the operator to the ledger. A filled-in form, or a refresh that
+        reposts it, would deposit again under a new key.
+        """
+        self.mock_subsidy_client.create_subsidy_deposit.side_effect = deposit_error
+        # Too little for the raise; only read when the deposit succeeds.
+        self.mock_subsidy_record.return_value = {'total_deposits': 1_200_000}
+
+        with self.assertLogs('enterprise_access.apps.subsidy_access_policy.admin.views', level='ERROR'):
+            response = self.client.post(self.url, self.form_data, follow=True)
+
+        self.assertRedirects(response, self.url)
+        assert not response.context['deposit_funds_form'].is_bound
+        self.assertContains(response, f'The deposit of $20,000.00 under {self.sales_contract_reference_id} may have')
+        self.mock_subsidy_client.create_subsidy_deposit.assert_called_once()
+        self.policy.refresh_from_db()
+        assert self.policy.spend_limit == 1_200_000
 
 
 class ForcedPolicyRedemptionAdminTests(TestCase):
