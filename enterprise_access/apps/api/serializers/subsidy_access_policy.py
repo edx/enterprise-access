@@ -351,7 +351,10 @@ class SubsidyAccessPolicyRedeemRequestSerializer(serializers.Serializer):
 
     For view: SubsidyAccessPolicyRedeemViewset.redeem
     """
-    lms_user_id = serializers.IntegerField(required=True)
+    lms_user_id = serializers.IntegerField(
+        required=True,
+        help_text='The learner to redeem for. Must be the requesting user, unless the requester is an operator.',
+    )
     content_key = ContentKeyField(required=True)
     metadata = serializers.JSONField(required=False, allow_null=True)
 
@@ -402,7 +405,10 @@ class SubsidyAccessPolicyCreditsAvailableRequestSerializer(serializers.Serialize
     )
     lms_user_id = serializers.IntegerField(
         required=True,
-        help_text='The user identifier for which available policies are filtered.',
+        help_text=(
+            'The user identifier for which available policies are filtered. Must be the requesting user, '
+            'unless the requester is an enterprise admin or operator.'
+        ),
     )
 
 
