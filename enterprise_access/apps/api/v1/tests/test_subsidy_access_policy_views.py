@@ -1490,6 +1490,9 @@ class TestSubsidyAccessPolicyRedeemViewset(APITestWithMocks):
         self.maxDiff = None
         self.enterprise_uuid = '12aacfee-8ffa-4cb3-bed1-059565a57f06'
 
+        # Learners may only redeem and read credits for themselves, so the requester is the learner used below.
+        self.user.lms_user_id = 1234
+        self.user.save()
         self.set_jwt_cookie([{
             'system_wide_role': SYSTEM_ENTERPRISE_LEARNER_ROLE,
             'context': self.enterprise_uuid,
@@ -1564,6 +1567,103 @@ class TestSubsidyAccessPolicyRedeemViewset(APITestWithMocks):
         self.addCleanup(contains_key_patcher.stop)
         self.addCleanup(get_content_metadata_patcher.stop)
         self.addCleanup(enterprise_user_record_patcher.stop)
+
+    @ddt.data(
+        # Everybody may use their own lms_user_id.
+        (SYSTEM_ENTERPRISE_LEARNER_ROLE, 1234, status.HTTP_200_OK, status.HTTP_200_OK),
+        (SYSTEM_ENTERPRISE_ADMIN_ROLE, 1234, status.HTTP_200_OK, status.HTTP_200_OK),
+        # Learners may not use anyone else's, admins may only read, and operators may do both.
+        (SYSTEM_ENTERPRISE_LEARNER_ROLE, 5678, status.HTTP_403_FORBIDDEN, status.HTTP_403_FORBIDDEN),
+        (SYSTEM_ENTERPRISE_ADMIN_ROLE, 5678, status.HTTP_200_OK, status.HTTP_403_FORBIDDEN),
+        (SYSTEM_ENTERPRISE_OPERATOR_ROLE, 5678, status.HTTP_200_OK, status.HTTP_200_OK),
+    )
+    @ddt.unpack
+    @mock.patch('enterprise_access.apps.subsidy_access_policy.models.get_and_cache_transactions_for_learner')
+    def test_requested_lms_user_id_authorization(
+        self, role, lms_user_id, expected_credits_status, expected_redeem_status, mock_transactions_for_learner,
+    ):
+        """
+        Verify who may read credits and redeem for which ``lms_user_id``, and that a denied redeem spends nothing.
+        """
+        self.set_jwt_cookie([{'system_wide_role': role, 'context': self.enterprise_uuid}])
+        mock_transactions_for_learner.return_value = {'transactions': [], 'aggregates': {}}
+        self.mock_get_content_metadata.return_value = {'content_price': 123}
+        self.subsidy_client.retrieve_subsidy.return_value = {'is_active': True, 'current_balance': 5000}
+        self.subsidy_client.create_subsidy_transaction.side_effect = None
+        self.subsidy_client.create_subsidy_transaction.return_value = {'uuid': str(uuid4())}
+
+        credits_response = self.client.get(
+            self.subsidy_access_policy_credits_available_endpoint,
+            {'enterprise_customer_uuid': self.enterprise_uuid, 'lms_user_id': lms_user_id},
+        )
+        assert credits_response.status_code == expected_credits_status
+        if expected_credits_status == status.HTTP_200_OK:
+            assert [policy['uuid'] for policy in credits_response.json()] == [str(self.redeemable_policy.uuid)]
+
+        redeem_response = self.client.post(
+            self.subsidy_access_policy_redeem_endpoint,
+            {'lms_user_id': lms_user_id, 'content_key': 'course-v1:edX+Privacy101+3T2020'},
+        )
+        assert redeem_response.status_code == expected_redeem_status
+        if expected_redeem_status == status.HTTP_200_OK:
+            create_kwargs = self.subsidy_client.create_subsidy_transaction.call_args.kwargs
+            assert create_kwargs['lms_user_id'] == lms_user_id
+        else:
+            self.subsidy_client.create_subsidy_transaction.assert_not_called()
+
+    @ddt.data(
+        # Staff who have any role in the customer may act for its learners.
+        (SYSTEM_ENTERPRISE_LEARNER_ROLE, status.HTTP_200_OK),
+        (SYSTEM_ENTERPRISE_ADMIN_ROLE, status.HTTP_200_OK),
+        # Being staff doesn't replace the role in the customer.
+        ('some-other-role', status.HTTP_403_FORBIDDEN),
+    )
+    @ddt.unpack
+    @mock.patch('enterprise_access.apps.subsidy_access_policy.models.get_and_cache_transactions_for_learner')
+    def test_staff_may_use_other_lms_user_id(self, role, expected_status, mock_transactions_for_learner):
+        """
+        Verify that edX staff with a role in the customer may read credits and redeem for another learner.
+        """
+        self.user.is_staff = True
+        self.user.save()
+        # The user object is shared by the whole test class.
+        self.addCleanup(setattr, self.user, 'is_staff', False)
+        self.set_jwt_cookie([{'system_wide_role': role, 'context': self.enterprise_uuid}])
+        mock_transactions_for_learner.return_value = {'transactions': [], 'aggregates': {}}
+        self.mock_get_content_metadata.return_value = {'content_price': 123}
+        self.subsidy_client.retrieve_subsidy.return_value = {'is_active': True, 'current_balance': 5000}
+        self.subsidy_client.create_subsidy_transaction.side_effect = None
+        self.subsidy_client.create_subsidy_transaction.return_value = {'uuid': str(uuid4())}
+
+        credits_response = self.client.get(
+            self.subsidy_access_policy_credits_available_endpoint,
+            {'enterprise_customer_uuid': self.enterprise_uuid, 'lms_user_id': 5678},
+        )
+        redeem_response = self.client.post(
+            self.subsidy_access_policy_redeem_endpoint,
+            {'lms_user_id': 5678, 'content_key': 'course-v1:edX+Privacy101+3T2020'},
+        )
+
+        assert credits_response.status_code == expected_status
+        assert redeem_response.status_code == expected_status
+        assert self.subsidy_client.create_subsidy_transaction.called == (expected_status == status.HTTP_200_OK)
+
+    @mock.patch('enterprise_access.apps.subsidy_access_policy.models.get_and_cache_transactions_for_learner')
+    def test_admin_of_another_customer_cannot_use_other_lms_user_id(self, _):
+        """
+        Verify that being an admin of one customer doesn't let a learner of this one read another learner's credits.
+        """
+        self.set_jwt_cookie([
+            {'system_wide_role': SYSTEM_ENTERPRISE_LEARNER_ROLE, 'context': self.enterprise_uuid},
+            {'system_wide_role': SYSTEM_ENTERPRISE_ADMIN_ROLE, 'context': str(uuid4())},
+        ])
+
+        response = self.client.get(
+            self.subsidy_access_policy_credits_available_endpoint,
+            {'enterprise_customer_uuid': self.enterprise_uuid, 'lms_user_id': 5678},
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
 
     @mock.patch('enterprise_access.apps.api_client.base_oauth.OAuthAPIClient')
     @mock.patch('enterprise_access.apps.subsidy_access_policy.models.get_and_cache_transactions_for_learner')

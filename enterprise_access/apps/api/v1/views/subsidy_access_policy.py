@@ -23,7 +23,7 @@ from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import HTTPError, RequestException, Timeout
 from rest_framework import authentication, mixins, permissions, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import APIException, NotFound
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied
 from rest_framework.generics import get_object_or_404
 from rest_framework.renderers import BrowsableAPIRenderer, JSONRenderer
 from rest_framework.response import Response
@@ -732,6 +732,25 @@ class SubsidyAccessPolicyRedeemViewset(UserDetailsFromJwtMixin, PermissionRequir
                 ordered_non_redeemable_policies.append((policy, reason))
         return redeemable_policies, ordered_non_redeemable_policies
 
+    def _check_can_act_for_learner(self, lms_user_id, override_permission):
+        """
+        Raise a 403 unless ``lms_user_id`` is the requesting user's own, or they are edX staff or hold
+        ``override_permission`` for the customer. The viewset's own permission only proves that the requester
+        belongs to the customer.
+        """
+        own_lms_user_id = self.lms_user_id or self.request.user.lms_user_id
+        if lms_user_id == own_lms_user_id:
+            return
+        if self.request.user.is_staff:
+            return
+        if self.request.user.has_perm(override_permission, self.enterprise_customer_uuid):
+            return
+        logger.warning(
+            '[%s] user %s was denied acting for lms_user_id %s in customer %s',
+            self.action, own_lms_user_id, lms_user_id, self.enterprise_customer_uuid,
+        )
+        raise PermissionDenied(detail='You do not have permission to use the lms_user_id of another user.')
+
     def policies_with_credit_available(self, enterprise_customer_uuid, lms_user_id):
         """
         Return policies with credit available, associated with the given customer, and redeemable by the given learner.
@@ -761,12 +780,17 @@ class SubsidyAccessPolicyRedeemViewset(UserDetailsFromJwtMixin, PermissionRequir
         Note that, for each redeemable policy that is *assignable*, the policy record
         in the response payload will also contain a list of `learner_content_assignments`
         associated with the requested `lms_user_id`.
+
+        Learners may only request their own `lms_user_id`. Enterprise admins, operators and edX staff may request
+        that of any learner. Anything else is a 403.
         """
         serializer = serializers.SubsidyAccessPolicyCreditsAvailableRequestSerializer(data=request.query_params)
         serializer.is_valid(raise_exception=True)
 
         enterprise_customer_uuid = serializer.data['enterprise_customer_uuid']
         lms_user_id = serializer.data['lms_user_id']
+        # The admin portal's learner detail page reads other learners' credits, so admins are allowed here.
+        self._check_can_act_for_learner(lms_user_id, SUBSIDY_ACCESS_POLICY_ALLOCATION_PERMISSION)
 
         try:
             policies_with_credit_available = self.policies_with_credit_available(enterprise_customer_uuid, lms_user_id)
@@ -804,7 +828,8 @@ class SubsidyAccessPolicyRedeemViewset(UserDetailsFromJwtMixin, PermissionRequir
         status codes::
 
             400: There are missing or otherwise invalid input parameters.
-            403: The requester has insufficient redeem permissions.
+            403: The requester has insufficient redeem permissions, or sent the `lms_user_id` of another
+                 user without being an operator or edX staff.
             422: The subsidy access policy is not redeemable in a way that IS NOT retryable.
             429: The subsidy access policy is not redeemable in a way that IS retryable (e.g. policy currently locked).
             200: The policy was successfully redeemed.  Response body is JSON with a serialized Transaction
@@ -834,6 +859,9 @@ class SubsidyAccessPolicyRedeemViewset(UserDetailsFromJwtMixin, PermissionRequir
         lms_user_id = serializer.data['lms_user_id']
         content_key = serializer.data['content_key']
         metadata = serializer.data.get('metadata')
+        # Redeeming spends credit and enrolls the learner, so only operators and edX staff may do it for someone else.
+        self._check_can_act_for_learner(lms_user_id, SUBSIDY_ACCESS_POLICY_WRITE_PERMISSION)
+
         try:
             # For now, we should lock the whole policy (i.e. pass nothing to policy.lock()).  In some cases this is more
             # aggressive than necessary, but we can optimize for performance at a later phase of this project.  At that
