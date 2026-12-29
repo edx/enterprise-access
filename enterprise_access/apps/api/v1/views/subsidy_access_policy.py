@@ -734,11 +734,14 @@ class SubsidyAccessPolicyRedeemViewset(UserDetailsFromJwtMixin, PermissionRequir
 
     def _check_can_act_for_learner(self, lms_user_id, override_permission):
         """
-        Raise a 403 unless ``lms_user_id`` is the requesting user's own, or they hold ``override_permission``
-        for the customer. The viewset's own permission only proves that the requester belongs to the customer.
+        Raise a 403 unless ``lms_user_id`` is the requesting user's own, or they are edX staff or hold
+        ``override_permission`` for the customer. The viewset's own permission only proves that the requester
+        belongs to the customer.
         """
         own_lms_user_id = self.lms_user_id or self.request.user.lms_user_id
         if lms_user_id == own_lms_user_id:
+            return
+        if self.request.user.is_staff:
             return
         if self.request.user.has_perm(override_permission, self.enterprise_customer_uuid):
             return
@@ -778,8 +781,8 @@ class SubsidyAccessPolicyRedeemViewset(UserDetailsFromJwtMixin, PermissionRequir
         in the response payload will also contain a list of `learner_content_assignments`
         associated with the requested `lms_user_id`.
 
-        Learners may only request their own `lms_user_id`. Enterprise admins and operators may request that of any
-        learner. Anything else is a 403.
+        Learners may only request their own `lms_user_id`. Enterprise admins, operators and edX staff may request
+        that of any learner. Anything else is a 403.
         """
         serializer = serializers.SubsidyAccessPolicyCreditsAvailableRequestSerializer(data=request.query_params)
         serializer.is_valid(raise_exception=True)
@@ -825,8 +828,8 @@ class SubsidyAccessPolicyRedeemViewset(UserDetailsFromJwtMixin, PermissionRequir
         status codes::
 
             400: There are missing or otherwise invalid input parameters.
-            403: The requester has insufficient redeem permissions, or is not an operator and sent the
-                 `lms_user_id` of another user.
+            403: The requester has insufficient redeem permissions, or sent the `lms_user_id` of another
+                 user without being an operator or edX staff.
             422: The subsidy access policy is not redeemable in a way that IS NOT retryable.
             429: The subsidy access policy is not redeemable in a way that IS retryable (e.g. policy currently locked).
             200: The policy was successfully redeemed.  Response body is JSON with a serialized Transaction
@@ -856,7 +859,7 @@ class SubsidyAccessPolicyRedeemViewset(UserDetailsFromJwtMixin, PermissionRequir
         lms_user_id = serializer.data['lms_user_id']
         content_key = serializer.data['content_key']
         metadata = serializer.data.get('metadata')
-        # Redeeming spends credit and enrolls the learner, so only operators may do it for someone else.
+        # Redeeming spends credit and enrolls the learner, so only operators and edX staff may do it for someone else.
         self._check_can_act_for_learner(lms_user_id, SUBSIDY_ACCESS_POLICY_WRITE_PERMISSION)
 
         try:

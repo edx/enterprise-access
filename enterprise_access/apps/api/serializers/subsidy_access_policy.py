@@ -353,7 +353,9 @@ class SubsidyAccessPolicyRedeemRequestSerializer(serializers.Serializer):
     """
     lms_user_id = serializers.IntegerField(
         required=True,
-        help_text='The learner to redeem for. Must be the requesting user, unless the requester is an operator.',
+        help_text=(
+            'The learner to redeem for. Must be the requesting user, unless the requester is an operator or edX staff.'
+        ),
     )
     content_key = ContentKeyField(required=True)
     metadata = serializers.JSONField(required=False, allow_null=True)
@@ -407,7 +409,7 @@ class SubsidyAccessPolicyCreditsAvailableRequestSerializer(serializers.Serialize
         required=True,
         help_text=(
             'The user identifier for which available policies are filtered. Must be the requesting user, '
-            'unless the requester is an enterprise admin or operator.'
+            'unless the requester is an enterprise admin, operator or edX staff.'
         ),
     )
 

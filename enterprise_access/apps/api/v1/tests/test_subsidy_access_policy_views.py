@@ -1611,6 +1611,43 @@ class TestSubsidyAccessPolicyRedeemViewset(APITestWithMocks):
         else:
             self.subsidy_client.create_subsidy_transaction.assert_not_called()
 
+    @ddt.data(
+        # Staff who have any role in the customer may act for its learners.
+        (SYSTEM_ENTERPRISE_LEARNER_ROLE, status.HTTP_200_OK),
+        (SYSTEM_ENTERPRISE_ADMIN_ROLE, status.HTTP_200_OK),
+        # Being staff doesn't replace the role in the customer.
+        ('some-other-role', status.HTTP_403_FORBIDDEN),
+    )
+    @ddt.unpack
+    @mock.patch('enterprise_access.apps.subsidy_access_policy.models.get_and_cache_transactions_for_learner')
+    def test_staff_may_use_other_lms_user_id(self, role, expected_status, mock_transactions_for_learner):
+        """
+        Verify that edX staff with a role in the customer may read credits and redeem for another learner.
+        """
+        self.user.is_staff = True
+        self.user.save()
+        # The user object is shared by the whole test class.
+        self.addCleanup(setattr, self.user, 'is_staff', False)
+        self.set_jwt_cookie([{'system_wide_role': role, 'context': self.enterprise_uuid}])
+        mock_transactions_for_learner.return_value = {'transactions': [], 'aggregates': {}}
+        self.mock_get_content_metadata.return_value = {'content_price': 123}
+        self.subsidy_client.retrieve_subsidy.return_value = {'is_active': True, 'current_balance': 5000}
+        self.subsidy_client.create_subsidy_transaction.side_effect = None
+        self.subsidy_client.create_subsidy_transaction.return_value = {'uuid': str(uuid4())}
+
+        credits_response = self.client.get(
+            self.subsidy_access_policy_credits_available_endpoint,
+            {'enterprise_customer_uuid': self.enterprise_uuid, 'lms_user_id': 5678},
+        )
+        redeem_response = self.client.post(
+            self.subsidy_access_policy_redeem_endpoint,
+            {'lms_user_id': 5678, 'content_key': 'course-v1:edX+Privacy101+3T2020'},
+        )
+
+        assert credits_response.status_code == expected_status
+        assert redeem_response.status_code == expected_status
+        assert self.subsidy_client.create_subsidy_transaction.called == (expected_status == status.HTTP_200_OK)
+
     @mock.patch('enterprise_access.apps.subsidy_access_policy.models.get_and_cache_transactions_for_learner')
     def test_admin_of_another_customer_cannot_use_other_lms_user_id(self, _):
         """
